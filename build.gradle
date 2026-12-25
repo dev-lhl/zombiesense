@@ -137,6 +137,9 @@ dependencies {
 // This block of code expands all declared replace properties in the specified resource targets.
 // A missing property will result in an error. Properties are expanded using ${} Groovy notation.
 var generateModMetadata = tasks.register("generateModMetadata", ProcessResources) {
+    // The template contains Chinese text; make sure it is read/written as UTF-8
+    // instead of the platform default charset.
+    filteringCharset = 'UTF-8'
     var replaceProperties = [
             minecraft_version      : minecraft_version,
             minecraft_version_range: minecraft_version_range,
@@ -181,4 +184,21 @@ idea {
         downloadSources = true
         downloadJavadoc = true
     }
+}
+
+// 纯策略自检不依赖 Minecraft 启动，也不属于游戏内验收；check 会先运行它。
+tasks.register('policyTest', JavaExec) {
+    group = 'verification'
+    description = 'Runs the dependency-free path budget and retry backoff checks.'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.zombiesense.PolicySelfTest'
+}
+
+tasks.named('check') {
+    dependsOn tasks.named('policyTest')
+}
+
+// 本项目没有 JUnit 套件；policyTest 才是实际的 check 依赖，避免空 test 任务因“未发现测试”而失败。
+tasks.named('test') {
+    enabled = false
 }

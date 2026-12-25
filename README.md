@@ -1,25 +1,549 @@
+# 僵尸感知 | Zombie Sense v0.4.5
 
-Installation information
-=======
+Minecraft **26.3** + NeoForge **26.3.0.119** 的僵尸共享索敌机制 + “会拆僵尸” + 主动拆光源 + 主手吸方块 / 搭路。
 
-This template repository can be directly cloned to get you started with a new
-mod. Simply create a new repository cloned from this one, by following the
-instructions provided by [GitHub](https://docs.github.com/en/repositories/creating-and-managing-repositories/creating-a-repository-from-a-template).
+> **v0.4.x（小版本）只面向 26.3**：`mods.toml` 的依赖范围是 `[26.3]`，jar 不能放进 26.2 实例。26.2 请继续用 v0.3.0。
 
-Once you have your clone, simply open the repository in the IDE of your choice. The usual recommendation for an IDE is either IntelliJ IDEA or Eclipse.
+本 mod 是从旧「僵尸群智 / Zombie Horde（v2.x）」中**另起的新项目**：旧版的僵尸自行分组、群组分配攻击对象、
+强化属性、爬墙、透视、僵尸不碰撞等全部删除，只保留并重新实现一套「共享索敌印象」，再加上 v0.2.0 的
+「会拆僵尸能寻路 / 拆除软方块」、v0.3.0 的「含破坏寻路（代价 + 竖直挖掘）」「再次索敌销毁路径点」「拆光源」，
+以及 v0.4.0 的「主手吸方块」「用主手方块搭路」。v0.4.1 修“会拆僵尸捡方块不稳定”：会拆僵尸必然能捡、拾取范围和玩家一样大（见 1.9）。
+v0.4.2 把 `/zombiesense breakers` 改成**持久化的难度开关**：写入配置 `forceAllBreakers`，重启后保持（见 1.5）。
+v0.4.3 在 breaker 开关下把原版“是否披甲”的判定默认设为通过（**必定披甲**），并修了“走到火把旁却不拆”的够得着判定（见 1.11）。
+v0.4.5 把 breaker 的拆／搭寻路改成**原版优先、失败后局部兜底**，补上每次启动额度、节点上限、失败退避和统计；默认索敌／寻路预算回到原版 35 格（见 1.12）。
 
-If at any point you are missing libraries in your IDE, or you've run into problems you can
-run `gradlew --refresh-dependencies` to refresh the local cache. `gradlew clean` to reset everything 
-{this does not affect your code} and then start the process again.
+## 1. 这个版本做了什么
 
-Mapping Names:
-============
-By default, the MDK is configured to use the official mapping names from Mojang for methods and fields 
-in the Minecraft codebase. These names are covered by a specific license. All modders should be aware of this
-license. For the latest license text, refer to the mapping file itself, or the reference copy here:
-https://github.com/NeoForged/NeoForm/blob/main/Mojang.md
+### 1.1 群 = 一片相邻的「强加载区块」
 
-Additional Resources: 
-==========
-Community Documentation: https://docs.neoforged.net/  
-NeoForged Discord: https://discord.neoforged.net/
+原版把完整加载的区块再分成两种：
+
+- **强加载**（`ENTITY_TICKING`）：区块里的实体会 tick；
+- **弱加载**（`BLOCK_TICKING`）：只有方块 tick，实体会停住。
+
+本 mod 的群只用**强加载区块**：玩家模拟距离内的区块 + **`/forceload` 强加载**区块，逐个确认
+它确实处于「已加载且强加载（实体可 tick）」状态。
+
+这些区块按相邻关系连成一片，一片 = 一个群。**相邻只认共边（上下左右），斜角不算相邻**——
+区块是正方形，只碰到一个角不能叫连成一片。
+
+同一片里的**所有僵尸**（僵尸、僵尸村民、尸壳、溺尸，以及其它 mod 的 `Zombie` 子类，僵尸猪灵除外）
+属于同一群，共享群内发现的敌人。两片不相邻的强加载区域**完全不相干**：各自的成员、各自的印象点。
+
+### 1.2 「索敌印象」= 非实体的路径点
+
+不是实体、不占实体 ID、不参与碰撞、不同步给客户端。它只是内存里的一枚记录：
+
+| 字段 | 含义 |
+| --- | --- |
+| 依附目标 UUID | 这枚印象是谁的 |
+| 最后已知位置 | 活跃跟踪时取目标实时坐标；不活跃后冻结 |
+| 状态 | 活跃（跟踪中）/ 不活跃 |
+| 已刷新次数、脱离索敌时刻、失活时刻 | 生命周期用 |
+
+### 1.3 生命周期（v0.3.0 改）
+
+> v0.1.x 是“被索敌就建点、看见就刷新”。但被直接索敌的僵尸走的是原版追击，路径点优先级更低，
+> 活跃点又跟着目标走，对被索敌的僵尸毫无加强作用。所以被直接索敌时**不建点**，v0.3.0 起还会**销毁**该目标已有的点。
+
+1. **僵尸索敌到目标** → 这个目标已有的印象点**立刻销毁**（不论活跃与否；群内共享出去的索敌同样算），
+   然后把目标直接共享给 `shareRange`（默认 35 格，与原版 `follow_range` 对齐）内的同群僵尸。**不建印象点。**
+   路径点只在“没僵尸盯着目标”时才有意义；之后再脱离索敌就从零开始一段新的跟踪。
+2. **僵尸脱离索敌**（原版目标被清空，目标还活着——通常是约 3 秒没有视线）→ 群里立刻为这个目标建一枚印象，
+   状态**活跃跟踪**，位置 = 目标当前坐标。
+3. 活跃跟踪期间每个 `refreshIntervalTicks`（默认 20 tick = 1 秒）按目标的**实时确切位置**刷新一次，
+   一共 `lostRefreshes`（默认 **5**）次——僵尸“变聪明了”，能预判目标消失后大概往哪走。
+4. 刷新次数用尽 → 转**不活跃**，位置冻结；再过 `inactiveLifetimeTicks`（默认 **1200 tick = 1 分钟**）销毁。
+5. **目标死亡 / 移除** → 印象点**立刻消失**（每 tick 检查一次依附目标）。
+6. 僵尸从目标 A **直接切换**到目标 B（A 还活着）→ B 的印象销毁，A 按脱离索敌处理建印象（v0.2.0 会漏掉 A）。
+7. 任何一只同群僵尸脱离索敌都会触发 / 重置这段跟踪。
+8. 所在的群**分裂**时，印象点按自身位置归入覆盖那块区块的新群，而不是一律留在旧群（v0.3.0）。
+
+> 注：第 3 步的“实时位置”直接读取目标实体当前坐标，所以即使群内所有僵尸都看不见玩家，
+> 印象点也会在脱离索敌后的 5 秒内跟着玩家走，之后才钉在最后位置。这是需求要的“预判”表现。
+
+### 1.4 僵尸的行为
+
+- 没有自身目标的僵尸：朝群内**最近的印象点**走（**活跃、不活跃都算**）。
+  只用原版 `PathNavigation`；印象点很远时原版 A* 会给出「走到搜索半径内最近可达点」的部分路径，
+  Goal 走完一段再从新位置续下一段。
+- 一旦有目标（自己看到的，或群共享的），原版 `ZombieAttackGoal` 接管，寻印象 Goal 自动让位。
+
+### 1.5 会拆僵尸（v0.2.0 新增，v0.3.0 大幅强化寻路）
+
+原版有一小部分僵尸带 `canBreakDoors` 属性（生成时按区域难度 roll，困难下最多约 10%），困难难度下会拆木门，
+寻路时也会把关着的木门当成可走。本 mod 把这类僵尸（以下简称**会拆僵尸**）的能力推广到**硬度在 `[0, 3]` 闭区间的实心方块**：
+
+- **只在追 / 在找时启用**：含破坏的寻路与拆除**只在追逐目标或走向印象点时**生效；原版随机游荡、穿村等无目的寻路
+  一律按原版规则走，不会凭空拆墙。
+- **v0.4.5 起只在原版过不去时兜底**：普通追击先完整走原版寻路；只有原版没有得到完整路径，才为这只 breaker
+  额外出一次带拆／搭规则的受限搜索。详细状态、预算和额度见 1.12。
+- **隔障索敌（v0.3.0 修复；只隔“能拆的方块”，不是全透视）**：原版 26.2 的 `NearestAttackableTargetGoal` 用
+  `TargetingConditions.forCombat()`，`checkLineOfSight` 默认为 true；目标被木板完全围住（僵尸眼睛到目标眼睛之间被挡）时
+  **一只僵尸都拿不到目标**，于是“只在追 / 在找时启用”的含破坏寻路和 `BreakBlocksGoal` 永远不会启动——这就是
+  “被围起来的村民完全不拆”的原因。现在会拆僵尸的索敌条件加 `ignoreLineOfSight()`（只绕开原版那条裸视线），再用
+  selector 叠上 `BreakerSensing.canSense`：目标要么有正常视线，要么**这条视线上的所有碰撞方块都满足
+  `BreakerZombies.isBreakable`**（有碰撞、非流体、硬度在 `[0, breakableMaxHardness]` 内——和拆墙是同一个判定）。
+  线上只要有一块不可拆方块（铁块、黑曜石、硬度超过上限的模组方块）就仍看不见、拿不到目标：**只透“自己能拆的墙”，
+  不是全透视**。范围仍沿用原版 `follow_range`（默认 35 格），随机间隔、目标类型、隐身 / 创造 / 队友过滤照旧；
+  只影响会拆僵尸，普通僵尸仍按原版需要视线。开关：配置 `breakerSenseThroughWalls`（默认 `true`；`false` 恢复只用原版视线）。
+- **寻路**：会拆僵尸的 A* 把这些方块视为可走，但**按硬度加破坏代价**（`breakPathCostPerBlock + 硬度 ×
+  breakPathCostPerHardness`，加在节点的 `costMalus` 上）。搜索预算（`maxVisitedNodes`）不变，所以同样的预算下
+  A* 会挑**最薄、方块最少**的墙拆，绕路更近时也会绕路。原版常见硬度：泥土 0.5、石头 1.5、木板 / 圆石 / 栅栏 2、木门 3；
+  铁门 / 铁块 5、黑曜石 50 不算。
+- **挖掘形状**（僵尸两格高）：
+  - **两格高的平通道**：依次拆脚前和头前的方块；
+  - **45° 上**（目标在上、僵尸在地下）：每步拆下一列的脚、头，**再拆自己头顶上方那格**作为跳起的净空，然后跳上去；
+    只做 45°（僵尸没法直上），正上方目标用来回折返的台阶逼近；
+  - **45° 下**：每步拆下一列的脚、头，然后掉下去；
+  - **垂直下**：直接拆**脚下**那格掉下去（目标在正下方时比 45° 更省方块，A* 自己会选）。
+  - 需要拆墙的**斜向**移动一律不做（斜穿实心墙角会卡住），通道都是正交方向的。
+- **头顶净空 / 矮洞误判（2026-12-19 17:35 修复）**：原版 `WalkNodeEvaluator.getPathTypeOfMob` 在脚格是 `OPEN`、
+  碰撞箱里其余格子的最大 malus 仍是 0 时，会把整列压回 `OPEN`。原版这没问题（实心方块 malus 是 -1，会被提前挡掉）；
+  但可拆实心方块被我们改判成 `WALKABLE`（malus 0）之后，**脚格空、头顶却压着一块可拆方块的 1 格高矮洞**会被压成
+  `OPEN`：A* 的 `findAcceptedNode` 随后走 `tryFindFirstGroundNodeBelow`，直接给出下一层的落点，却没把头顶那块
+  真挡路的方块算进“要拆的格子”。`BreakBlocksGoal` 又只看路径节点本身（那里是空气），找不到可拆目标——
+  僵尸就照着这条“假路”走到矮洞口顶墙，原地不动（存档里 3 只僵尸挤在 `(-64,-51,-30)`、头顶的 `(-64,-50,-31)`
+  仍是金合欢木，就是这种情况）。现在碰撞箱里只要有一格是被 `breakPathType` 改判过的方块，就不接受这次 `OPEN`
+  压缩、改返回 `WALKABLE`：头顶方块的破坏代价照常由 `nodePenalty` 记在节点上，`BreakBlocksGoal` 的向前看也会
+  把 `foot.above()` 那块认成要拆的目标。
+- **拆除**：走到跟前后由本 mod 的 `BreakBlocksGoal` 拆掉，耗时 = 硬度 × `breakTicksPerHardness`
+  （默认 80 → 木门 240 tick = 12 秒，与原版拆门一致）。有裂纹进度、挖掘音效、挥手动画；
+  **默认掉落物品**（`breakDrops`，拆墙与拆光源共用一个开关）。
+- **坚持拆完**：一旦认定了某个方块，只要它还是可拆方块就不再换目标（路径重算、索敌对象变化都不影响），
+  只有连续 5 秒够不着它（被击退、卡住）才放弃。
+- 例外：
+  - **能直接跳上去的台阶**（脚下是实心地面、台阶顶上那格是空）仍按原版跳过去，不拆；但**台阶顶上那一格本身是可拆方块**
+    （例如楼梯顶端那一列木板上还压着“挡住楼梯的一格”）时，按竖直拆墙移动处理：先把顶上那格拆掉再跳上去；
+  - 容器（箱子、木桶、漏斗等）同样会拆，里面的物品会按原版逻辑洒出来；
+  - 木门的**寻路**仍交给原版（困难下原版 `BreakDoorGoal` 先拆）；非困难难度下原版拆不了，由本 mod 的 Goal 兜底拆掉；
+  - 拆除仍尊重 `mobGriefing` 游戏规则和保护类 mod 的 `EntityMobGriefingEvent` / `LivingDestroyBlockEvent`。
+- **难度开关** `/zombiesense breakers`（v0.4.2 起持久化）：开启后所有**新刷新**的僵尸（自然生成、刷怪蛋、`/summon`、增援、
+  本 mod 的 `spawnpack`；不含区块加载进来的）都带 `canBreakDoors`，也就是全部成为会拆僵尸（因此也会拆、必然能捡、
+  拾取范围和玩家一样大，见 1.9；v0.4.3 起，**走原版披甲判定的**新刷新僵尸必定披甲，见 1.11）。开关写入
+  `config/zombiesense-local.toml` 的 **`forceAllBreakers`** 并立即保存，**重启后保持**；也可以直接改配置文件
+  （NeoForge 会热重载）。
+  只影响设置之后新刷新的僵尸；已经存在的僵尸不会变。不带参数时切换当前值，带 `true|false` 时显式设置；两种写法都会保存。
+
+实现：`BreakPathfinding` 负责全部规则，`WalkNodeEvaluatorMixin` 只做五个注入（都在 26.2 的 `WalkNodeEvaluator` 上）：
+`getPathType` 把可拆方块改判为可走（仍保留原版对紧挨岩浆 / 火的邻居危险代价）；`getPathTypeOfMob` 在碰撞箱里有
+被改判方块时不接受原版的 `OPEN` 压缩（防止头顶压着可拆方块的矮洞被误判成可以直接掉下去）；
+`getNodeAndUpdateCostToMax` 给节点加破坏代价；`getNeighbors` 去掉要拆墙的斜向邻居、追加 45° 上 / 45° 下 / 垂直下；
+`prepare` 每次搜索清空“已加价节点”。
+之所以需要 Mixin，是因为原版节点类型判定走 `PathfindingContext` + 服务端级按位置缓存（跨生物共享），
+没有任何公开 API 能按单只僵尸覆盖；而 26.2 原版邻居生成只在同层节点不可走时才 `tryJumpOn`，实心地下全是可走，
+不注入就不会有竖直移动。另有一个 `@Accessor` 接口 Mixin（`NodeEvaluatorAccessor`）用来读取父类 `NodeEvaluator` 的
+`mob` / `currentContext` / `nodes`——26.2 的 `WalkNodeEvaluator` 自己不声明这些字段，`@Shadow` 不会沿继承链查找，
+直接 shadow 会在生成僵尸时崩溃。
+
+“隔障索敌”：`NearestAttackableTargetGoalMixin` 在 `NearestAttackableTargetGoal.getTargetConditions()` 返回时，
+只对 `BreakerZombies.isBreaker(mob)` 的僵尸把条件换成 `copy().ignoreLineOfSight()`，并在原 selector 之外叠上
+`BreakerSensing.canSense`——它沿 `BlockGetter.traverseBlocks` 逐格检查实际挡路的碰撞形状（`VoxelShape.clip`），
+全部 `isBreakable` 才算“看得见”。`TargetGoalAccessor` 读父类 `TargetGoal` 的 `mob` 字段；`TargetingConditionsAccessor`
+读原版 goal 自带的 selector（例如海龟的 `BABY_ON_LAND_SELECTOR`），取出后一起调用、不丢弃。原版目标类型 / 范围 /
+随机间隔 / 隐身与创造模式过滤都原样保留，只是把“裸视线”换成“视线上的遮挡物都能拆”。
+
+性能上，`NearestAttackableTargetGoalMixin` 会在 selector 里先用 `follow_range` 做距离前置过滤（26.3 的
+`TargetingConditions.test` 是先 selector、后 range，而候选来自按 follow_range 膨胀的 AABB，角落候选可能超距），
+避免对注定被 range 拒绝的目标做完整射线遍历；`WalkNodeEvaluatorMixin` 在一次搜索内复用 `Session`，不再每个节点分配。
+两者都不改变最终判定结果。
+
+### 1.7 主动拆光源（v0.3.0 新增）
+
+没事可做的**会拆僵尸**（**没有目标、也没有印象点可去**）会去拆附近的“光源”，让刷怪更多。优先级 6：低于追击（3）和
+走向印象点（5），高于游荡（7），一有更高优先级的事就放下火把。
+
+- 光源由方块标签 **`zombiesense:light_sources`** 决定，默认只有火把（火把 / 壁挂火把 / 灵魂火把 / 灵魂壁挂火把），
+  数据包可以覆盖或追加；硬度还必须在 `[0, lightSourceMaxHardness]`（默认 `[0, 3]`）闭区间内。
+- 每 `lightSourceScanIntervalTicks`（默认 20 tick，按实体 id 错开）在 `lightSourceScanRadius`（默认 6）格内
+  确定性地找最近的一枚，用原版导航走过去，够得着就拆（火把硬度 0 → 立刻；判定见 1.11 第 2 点：
+  到方块格角水平 ≤1.5 格，或者寻路确认可达并走到终点后到方块中心水平 <2.0 格）。
+  连续 10 秒够不着就放弃并把那格拉黑 30 秒。
+- 只有会拆僵尸会做：会拆就是会拆，不会拆的什么都不拆；`/zombiesense lights` 临时开关，配置 `breakLightSources` 持久开关。
+- 拆除同样尊重 `mobGriefing` 与保护类 mod；掉落与拆墙共用 `breakDrops`（默认开）。
+
+### 1.6 明确没有做的事（回归原版僵尸）
+
+- 不改移动速度、感知范围、跳跃、摔落等任何属性（v0.4.3 的“必定披甲”改的是是否穿护甲与穿什么，不改护甲值、韧性等属性）。
+- 不爬墙。普通僵尸不透视、不穿墙索敌；**会拆僵尸**例外：索敌时忽略视线遮挡（见 1.5），否则完全被围住的目标永远拿不到目标。
+- 普通寻路不改原版搜索预算和移动控制；只在原版失败后的兜底搜索里临时改节点判定、节点代价和竖直邻居（旧策略除外）。
+- 不让僵尸之间免碰撞、免挤压。
+- 不生成任何实体（没有 EntityScent 之类）。
+- 不做持久化：印象点是内存对象，重启 / 重进世界后清空。
+
+### 1.8 性能排查记录（2026-12-19）
+
+- 本 mod 的全部逻辑都在服务端，**不注册任何攻击 / 受伤 / 交互事件，也没有客户端 tick 或渲染代码**。
+  徒手打猪不会触发本 mod 的任何额外路径；`/zombiesense particles` 只是调试粒子，默认关闭。
+- 2026-12-19 17:49–17:50 新存档“超级困难生存”的卡顿日志来自 **Numen 0.1.6-beta 的 `fish`**：
+  `NumenPathing` 报告了 11 次 ≥100ms 的主线程寻路搜索（合计约 16.3 秒，单次最长约 3.0 秒），并伴随原版
+  `Can't keep up!` 三次（2224 / 2034 / 8447 ms）。`fish` 不是 Zombie，不经过本 mod 的含破坏寻路分支。
+- 当时已知的成本放大是 `sharedPathLength=72`：26.2 的 `PathNavigation.setRequiredPathLength` 会让
+  `maxVisitedNodes = floor(max(follow_range, 72) × 16) = 1152`（原版 560）。如果去掉 Numen 后仍偶发卡顿，
+  可先把该值降到 48（768 节点）或 0（原版 560 节点）做对照。v0.4.5 已把默认值改回原版预算，并把重型规则挪到兜底；
+  新默认值不会改写已经存在的配置文件。
+
+### 1.9 主手吸方块（v0.4.0 新增）
+
+原版僵尸没有背包，只有 6 个装备槽；泥土这类东西是它**捡来的**：会拆僵尸拆墙默认掉落（`breakDrops`），
+掉落物就生成在嘴边，然后被捡起来放进主手。
+
+原版 `Mob.pickUpItem` 只捡一次：主手不空时要过 `canReplaceCurrentItem`，它比较攻击力 / 附魔 / 耐久，**不比较数量**，
+两块泥土之间判不出胜负，所以“捡一个之后再也不捡”。现在主手已经是某种**方块物品**且未满一组时，地上**同物品、同组件**
+的方块会继续并进这一组（最多到一组上限，泥土就是 64 个）；主手空、不是方块、物品不同、已满组，仍走原版。
+和原版一样调用 `onItemPickup` / `take`（成就判定、客户端收取动画），捡过东西的僵尸也不会自然消失。
+开关：`stackPickup`（默认 `true`）。实现：`MobMixin` 在 `Mob.pickUpItem` 开头询问 `StackPickup.merge`。
+
+**v0.4.1：会拆僵尸必然能捡、拾取范围和玩家一样大。**
+
+原来“捡起第一块”走的是原版随机：`Zombie.finalizeSpawn` 只按 `0.55 × 难度系数` 的概率设 `CanPickUpLoot`
+（刷怪蛋 / 命令生成的也可能是 0），没开拾取的僵尸脚边有方块也永远不会捡。2026-12-25 的测试存档里那只僵尸
+就是 `CanPickUpLoot: 0`，旁边 0.3 格处躺着 2 个云杉木板。现在：
+
+- 只要是**会拆僵尸**（`canBreakDoors`，且 `breakBlocks` 开着；`/zombiesense breakers true` 后新刷新的僵尸全部是），
+  加入世界时一律 `setCanPickUpLoot(true)`；它们也会捡原版范围内的武器 / 装备（原版本来就会，只是概率）。
+- 会拆僵尸的拾取范围**和玩家一样**：`getBoundingBox().inflate(1.0, 0.5, 1.0)`（玩家在 `Player.aiStep` 里就是这个值）。
+  原版 Mob 的 `getPickupReach()` 是整数 `Vec3i(1, 0, 1)`，水平与玩家相同（1 格），但竖直少 0.5 格，也比拆方块的
+  1.5 格够得着距离小；整数 `Vec3i` 表达不了 0.5，所以 `MobMixin` 在 `Mob.aiStep` 里把拾取 AABB 的 `inflate` 调用
+  替换成玩家的范围。普通僵尸（不是会拆僵尸）的拾取规则、范围都保持原版。
+- 这条规则不受 `stackPickup` 开关影响（它控制的是“同类方块并进一组”，见上）；这两项是“会拆僵尸”的固定属性。
+
+### 1.10 用主手方块搭路（v0.4.0 新增）
+
+**手里拿着可用方块的会拆僵尸**，在追逐目标或走向印象点时（与含破坏寻路同一个启用条件）会用主手的方块搭路：
+
+- **横向搭桥**：缺口对面的格子脚下放一块，可以跨水、跨岩浆；
+- **45° 斜坡**：相邻列高一格的脚下放一块，然后跳上去（目标在高处时一段一段斜着上去）；
+- **垂直搭柱**：原地跳起、在脚下放一块，落在上面（正上方的目标）。
+
+规则：
+- **每格消耗主手 1 个方块**；方块用完就不再出现搭建路线，走到一半的僵尸停在缺口前改走别的路。
+- **只在 A* 觉得划算时搭**：每搭一格加 `buildPathCost`（默认 4 格）的代价。原版的“直接跳下去”照旧保留，
+  缺口不深、摔下去更便宜时僵尸会跳下去而不是搭桥；绕路明显更近时会绕路。落点周围有岩浆 / 火时再加价。
+- 只沿四个正交方向搭，不搭斜向桥；只放**放下后是完整一格、不会掉落、不是方块实体**的方块（泥土、圆石、木板、
+  石头都行；沙子 / 沙砾这类会掉落的方块不算）。
+- 放置前会问 `mobGriefing`（`EntityMobGriefingEvent`）和保护类 mod 的 `BlockEvent.EntityPlaceEvent`；
+  要放的格子里有其它生物时不放（垂直搭柱时方块放在自己脚下，自己不算）。
+- 僵尸站在离缺口约 1.3 格处停下，等 `buildPlaceTicks`（默认 6 tick）后放下方块（有挥手和放置音效），
+  然后由原版追击 / 印象 Goal 重新寻路继续走。每次只放一块，下一段缺口再触发一次。
+- 开关：`buildPath`（默认 `true`）；局内 `/zombiesense build` 临时切换。
+
+实现：`BuildPathfinding.addBuildMoves` 在 `WalkNodeEvaluatorMixin.getNeighbors` 的末尾追加三类搭建节点
+（类型 `WALKABLE`，代价 = 搭建代价，走和含破坏移动同一个 `Session.offer`，已出队的节点不会重复加、`cameFrom` 不会成环）；
+`BuildPathGoal`（优先级 1，登记在 `BreakBlocksGoal` 之前，两者共用 MOVE + LOOK 标志互斥运行）负责停下、放置、消耗方块。
+
+A* 不记录“手里还剩几块”，所以一条路径里可能规划出比手里方块更多的搭建格；多出来的部分在方块用完后的下一次
+寻路里自动消失，不会出现“悬空的假路”被一直追着走。
+
+### 1.11 v0.4.3：breaker 必定披甲 + 拆火把够得着修正
+
+**1) breaker 开关下，僵尸必定披甲——直接把原版的“是否披甲”判定默认设为通过。** 原版披甲只有 `Zombie#finalizeSpawn`
+→ `Mob#populateDefaultEquipmentSlots` 开头的一次掷骰：`random.nextFloat() < 0.15F × getSpecialMultiplier()`；
+通过后原版自己完成整套披甲流程（材质、件数、附魔）。简单难度和普通的开局区域系数是 0，永远掷不进；困难开局只有 1.875%。
+现在 `/zombiesense breakers true`（`forceAllBreakers=true`）时，`MobArmorMixin` 用 MixinExtras 的
+`@ModifyExpressionValue` 把**这一次** `random.nextFloat()` 的结果换成 `-1.0F`（必小于右侧，难度系数为 0 时也成立），
+其余一行不动，**没有另写一套披甲掷骰或补甲**：
+
+- 材质：皮革 / 铜 / 金 三选一，再做 3 次 10.87% 的升级（锁链 → 铁 → 钻石）；
+- 件数：头 → 胸 → 腿 → 脚，每加一件后按原始难度决定是否提前停（困难 10%，其余 25%）——所以至少有一件（头盔），
+  困难下约 72.9% 是四件全套；
+- 附魔：每件护甲按 `0.5 × 特殊难度系数` 的概率，用原版 `mob_spawn_equipment` 附魔池（非宝藏、按难度选成本）。
+
+**只影响原本就会走到这个门槛的生成**：`Zombie#finalizeSpawn` 在非 `CONVERSION` 时调用
+`this.populateDefaultEquipmentSlots(...)`，普通僵尸、尸壳、非转化僵尸村民都会走到 `Mob` 的这套判定，breaker 开关下
+必定进入（新刷新的这些僵尸至少一件头盔）。`breakers` 关闭时这个 `nextFloat()` 原样返回，披甲完全按原版概率。
+**原本不存在这一步披甲判定的流程一个都不会被新增护甲**：`Drowned` 与 `ZombifiedPiglin` 各自重写
+`populateDefaultEquipmentSlots` 且不调用 `super`（原版就没有这套判定）；`CONVERSION` 跳过装备；本 mod 的 `spawnpack`
+用 `EntityType.create`、不调 `finalizeSpawn`；`AbstractSkeleton` 等其它生物虽然也调用 `Mob` 的同一方法，但不是
+`Zombie`，不受影响。已经存在、区块加载回来的僵尸不会重新初始化，也不会变。
+
+**2) 拆火把“走到旁边却不拆”修复。** 26.3 的 `PathFinder` 在节点距目标方块的曼哈顿距离 ≤ `reachRange` 时就算到达；
+`BreakLightSourceGoal` 向火把寻路用的是 `reachRange=1`，所以终点常常落在火把的**相邻格**（例如火把在 `(1,0)`，
+僵尸停在 `(1,1)` 的格中心）。旧 `withinReach` 只认“到方块格角水平 ≤1.5 格”，站在相邻格中心算出来是
+√(0.5²+1.5²)=1.58 格 → 判够不着 → 站着卡 10 秒后放弃并拉黑 30 秒；从北 / 西侧来时停的相邻格又恰好 ≤1.5，
+所以“时好时坏”。现在 `withinReach` 增加一条：本次寻路**确认可达**（`Path#canReach()`）并且已走到终点后，
+再用原版 `BreakDoorGoal` 的持续判定“到方块中心水平 < 2.0 格”；未确认可达时仍只用旧的 1.5 格判定，
+不会因为这次放宽而在走不到的情况下够到火把。寻路 / 放弃（连续 10 秒）/ 拉黑（30 秒）的其余逻辑不变。
+
+2026-12-25 21:04 的测试存档 `僵尸搭路测试` 里：唯一火把在 `(1,-60,0)`，带 `CanBreakDoors:1` 的僵尸停在
+`(1.80,-60,1.73)`——距火把格角 1.91 格（旧判定失败），距方块中心水平 1.27 格（新判定通过）。以 26.3 `PathFinder`
+的规则离线复算（平地、火把周围 48 个起点）：其中 25 个起点的终点是 `(1,1)` / `(2,0)` 一类的相邻格（旧判定失败），
+从北 / 西侧来的多停在 `(1,-1)` / `(0,0)`（旧判定通过），48 个终点到方块中心的水平距离都 < 2.0。该修复未经游戏内验证。
+
+### 1.12 v0.4.5：原版优先的局部拆／搭兜底
+
+旧版只要 breaker 在追目标或走向印象点，**每一次**寻路都会进入带拆、搭规则的 `WalkNodeEvaluator`；共享目标还会把
+`requiredPathLength` 抬到 72，连带原版部分也按约 1152 节点搜。僵尸一多，普通追击也被放大。v0.4.5 改的是入口和预算，
+不改变拆、搭的方块判定、代价、挖掘／放置进度或保护事件。
+
+- **预算先回原版**：`shareRange` 默认 35、`seekPathLength` 默认 35、`sharedPathLength` 默认 0。新策略不再在实体加入
+  世界时调用 `setRequiredPathLength`，所以普通寻路沿用 `follow_range` 的原版预算；默认 35 时访问上限是
+  `floor(35 × 16) = 560`。**已有配置文件里的旧数字不会被自动改写**，升级后需要自己把这三项调到所需值。
+- **普通追击原样放行**：`PathFinderMixin` 只在一次真实 `findPath` 返回后观察结果。原版已经 `canReach()` 就直接返回，
+  `WalkNodeEvaluatorMixin` 此时没有拿到“本次允许重型规则”的线程内标记，和普通僵尸走同一套邻居与代价。
+  这里没有拦 `createPath`，因为同目标的旧路没走完时它会直接返回缓存、根本不发生搜索。
+- **失败或只有部分路径、并且确实卡住才兜底**：符合条件的 breaker（正在追目标／找印象点、`breakBlocks` 开着）要
+  连续至少两次看到原版失败／不完整，且期间实际位移不到 0.75 格，才会额外搜索。移动目标导致原版暂时只有部分路径、
+  但僵尸仍在前进时不会启动重型规则。兜底在同维度、同一服务端线程进行；由 `PathFallback` 临时武装标记，仍用
+  原来的目标集，但长度取原请求与 `heavyPathMaxLength` 的
+  较小值，访问节点上限取原请求上限与 `heavyPathMaxVisitedNodes` 的较小值。搜索结束后无论成败都恢复
+  `PathFinder.maxVisitedNodes` 并解除标记。只有兜底结果能到达目标，或两边都不完整时终点离目标更近，才替换原版结果；
+  否则仍返回原版路径，不把更差的路塞给 Goal。兜底路径仍交给现有 `BreakBlocksGoal` / `BuildPathGoal` 执行。
+- **每维度每 tick 限额**：`heavyPathSearchesPerTick` 默认 1，拿不到额度的请求不记失败、不跑搜索，下一次导航重试
+  再申请。每只僵尸还有独立退避：兜底连续失败按 40、80、160、320、640、1200 tick 增长并封顶，再叠加按实体固定的
+  抖动；一次成功后也至少等 20 tick 左右。由于没有额外的异步队列，不承诺严格 FIFO；公平性靠每 tick 额度、成功后
+  冷却和继续失败后的退避避免同一只僵尸连续占用。失败状态不会因为移动目标换了一格坐标就清零；只有真正移动、原版
+  完整到达或兜底成功才重置。要立刻恢复普通原版寻路，可把 `heavyPathSearchesPerTick` 设为 0。
+- **“接受了路”不等于“前进了”**：`SeekImpressionGoal` 只有实际向目标靠近至少四分之一格才清零本次运行的失败计数；
+  每次 Goal 重新开始（例如拆墙中断后恢复）都会重新计数，避免上一个印象的失败连累新目标。一段部分路径
+  走完仍没靠近就记失败；连续三次无进展开始按 100、200、400、800、1200 tick 退避并带抖动。活跃印象点移动时
+  只重置比较基准，不把旧位置的进展算到新位置，也不直接记失败。
+- **总开关现在完整停用**：`enabled=false` 时新加入的僵尸不再被本 mod 改写难度／拾取属性或补 Goal；已经带着
+  自定义 Goal 的僵尸在 `canContinueToUse` 也会停下拆、搭、拆光源和寻印象，兜底入口同样拒绝启动。开关恢复后
+  下次加入世界的僵尸会重新补 Goal。普通原版 AI 不受影响。
+- **调试统计**：`/zombiesense pathstats` 查看原版失败后的兜底请求、启动、额度延后、退避跳过、采纳／不如原版／
+  找不到路、异常、返回路径节点数与耗时；`/zombiesense pathstats reset` 清零。统计不含原版寻路本身耗时，也不能
+  替代 spark／游戏内对照。
+
+实现入口是 `PathFinderMixin`（仅真实搜索返回时观察）与 `PathFallback`（限额、退避、比较、统计）；`PathFallback`
+在一次兜底调用期间设置线程内标记，原来的 `WalkNodeEvaluatorMixin` 只在标记对应当前僵尸时启用拆／搭邻居。
+`vanillaFirstPathfinding=false` 可回滚到旧行为（那时 `sharedPathLength` 才重新参与），便于做 A/B 对照。
+
+## 2. 配置
+
+文件：`config/zombiesense-local.toml`（首次启动自动生成）。默认值即需求数字。
+
+> 26.3 的 loader 把配置类型 `COMMON` 改成了 `LOCAL`，文件名跟着从 `zombiesense-common.toml` 变成
+> `zombiesense-local.toml`；从 v0.3.0 升级时旧的 `-common.toml` **不会被读取**，自定义过的值需要手动搬过去。
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 总开关（群 / 印象 / 共享 / 寻印象 Goal / 已有拆搭任务）；关闭后新加入的僵尸不被本 mod 改写 |
+| `refreshIntervalTicks` | `20` | 印象活跃跟踪的刷新周期（1 秒） |
+| `lostRefreshes` | `5` | 脱离索敌后按目标实时位置跟踪几次，之后转不活跃；0 = 立刻不活跃 |
+| `inactiveLifetimeTicks` | `1200` | 不活跃后存活多久销毁（从转不活跃起算，1 分钟） |
+| `maxImpressionsPerGroup` | `64` | 每群印象点上限 |
+| `shareRange` | `35.0` | 目标共享半径（格），默认与原版 `follow_range` 对齐；0 = 不共享目标 |
+| `sharedPathLength` | `0.0` | 旧策略下共享目标的原版寻路长度；默认 0 = 不覆盖原版预算；新策略下不生效 |
+| `vanillaFirstPathfinding` | `true` | v0.4.5：普通追击先走原版，失败后才局部兜底；false = 回滚旧行为，每次寻路都带拆搭规则 |
+| `heavyPathMaxLength` | `35.0` | v0.4.5：兜底搜索自己的最大长度（格），与原版请求取较小值 |
+| `heavyPathMaxVisitedNodes` | `560` | v0.4.5：每次兜底的访问节点上限，与原版请求上限取较小值；更小更省但可能搜不到复杂缺口 |
+| `heavyPathSearchesPerTick` | `1` | v0.4.5：每维度每 tick 最多启动几次兜底；0 = 完全不兜底，只走原版 |
+| `seekImpressions` | `true` | 无目标时是否朝印象点走 |
+| `seekSpeed` | `1.0` | 朝印象点走的速度倍率 |
+| `seekPathLength` | `35` | 朝印象点寻路时原版 A* 的搜索半径，默认与原版一致 |
+| `seekRepathTicks` | `10` | 两段寻路之间的间隔 |
+| `seekArriveRadius` | `2.5` | 离印象点多近算到达 |
+| `breakBlocks` | `true` | 会拆僵尸是否把硬度 ≤ 上限的实心方块视为可寻路、可拆除（独立于 `enabled`） |
+| `forceAllBreakers` | `false` | 难度开关：所有新刷新的僵尸都成为会拆僵尸，并且原版“是否披甲”判定默认通过（必定披甲，v0.4.3）；`/zombiesense breakers` 改写并保存这一项，重启后保持（v0.4.2） |
+| `breakerSenseThroughWalls` | `true` | 会拆僵尸是否隔着能拆的方块（视线上的碰撞方块都满足 `isBreakable`，硬度 ≤ 上限）索敌；隔不了铁块 / 黑曜石，不是全透视；`false` = 只用原版视线 |
+| `breakableMaxHardness` | `3.0` | 可寻路 / 拆除的方块硬度上限（闭区间） |
+| `breakTicksPerHardness` | `80` | 拆除耗时 = 硬度 × 该值（tick） |
+| `breakPathCostPerBlock` | `2.0` | 含破坏寻路：每拆一个方块的额外代价（格） |
+| `breakPathCostPerHardness` | `2.0` | 含破坏寻路：每点硬度的额外代价（格） |
+| `breakLightSources` | `true` | 没事可做的会拆僵尸是否主动拆光源 |
+| `lightSourceMaxHardness` | `3.0` | 可拆光源硬度上限（闭区间） |
+| `lightSourceScanRadius` | `6` | 找光源的水平扫描半径（格） |
+| `lightSourceScanIntervalTicks` | `20` | 光源扫描间隔（tick） |
+| `breakDrops` | `true` | 会拆僵尸拆掉的方块是否掉落（拆墙、拆光源共用） |
+| `stackPickup` | `true` | 僵尸主手已有方块物品时，地上的同类方块继续并进主手那一组（v0.4.0）；会拆僵尸必然能捡、范围同玩家是固定属性，不受此开关影响（v0.4.1） |
+| `buildPath` | `true` | 手里有方块的会拆僵尸能否搭路：横桥 / 45° 斜坡 / 垂直搭柱（v0.4.0） |
+| `buildPathCost` | `4.0` | 搭路寻路：每搭一格的额外代价（格），越大越倾向绕路 |
+| `buildPlaceTicks` | `6` | 站定后到方块放下之间的时间（tick） |
+| `debugParticles` | `false` | 调试粒子默认关闭；局内用 `/zombiesense particles` 开关 |
+| `logVerbose` | `false` | 详细日志 |
+
+## 3. 游戏内调试命令
+
+需要 OP（权限等级 2）。全部在服务端执行。
+
+```
+/zombiesense status                  # 本维度有几个群、多少僵尸、多少印象点，以及 breakers / lights / drops / build 开关状态
+/zombiesense impressions             # 每枚印象点的目标、坐标、状态、跟踪次数、剩余寿命
+/zombiesense particles               # 临时开关印象点粒子（默认关）
+/zombiesense particles <true|false>  # 显式开关
+/zombiesense breakers                # 切换“新刷新的僵尸全部会拆、必定披甲”；写入配置，重启后保持（v0.4.2 / v0.4.3）
+/zombiesense breakers <true|false>   # 显式开关；同样写入配置
+/zombiesense lights                  # 切换“没事可做的会拆僵尸主动拆光源”
+/zombiesense lights <true|false>     # 显式开关
+/zombiesense drops                   # 切换“会拆僵尸拆除掉落”（拆墙与拆光源共用）
+/zombiesense drops <true|false>      # 显式开关
+/zombiesense build                   # 切换“手里的方块的会拆僵尸会搭路”（v0.4.0）
+/zombiesense build <true|false>      # 显式开关
+/zombiesense pathstats               # v0.4.5：查看本进程的兜底请求、启动、延后、退避、结果与耗时
+/zombiesense pathstats reset         # v0.4.5：清零兜底统计
+/zombiesense spawnpack <数量>        # 在脚下附近生成一小群测试僵尸
+/zombiesense clearmemory             # 清空本维度所有印象点
+```
+
+**调试粒子**：大颗 dust，存活数秒，不会一出现就消失；每 10 tick 在原位补一次。
+活跃跟踪 = 橙红，不活跃 = 蓝，方便开发者一眼看出印象点的状态和位置。
+
+## 4. 建议的局内验收步骤
+
+1. 夜晚（或洞穴）站住，用 `/zombiesense spawnpack 8` 生成 8 只僵尸，让其中一只看到你。
+   - 预期：8 只全部转向你并开始追击（48 格内的共享目标）；
+     `/zombiesense status` 有 1 个群、8 只成员，**但印象点为 0**（被直接索敌不建点），没有橙红粒子。
+2. 挡视线（柱子 / 墙后躲好），不要离开太远，在墙后左右移动。
+   - 预期：约 3 秒后僵尸失去原版目标，**这时**才出现一枚印象点（橙红粒子）；
+     最初 5 秒内粒子跟着你的实时位置移动，`/zombiesense impressions` 显示“实时跟踪 n/5”；
+     5 秒后粒子变蓝并钉住不动；60 秒后粒子消失、印象点销毁。
+3. 躲好后再让任意僵尸看到你：
+   - 预期：这枚印象**立刻销毁**（`/zombiesense impressions` 不再列出、粒子消失）；再次脱离后从零开始一枚新的活跃印象。
+4. 让被记录的目标死亡（例如 `/kill` 目标或让村民当目标后被杀）：
+   - 预期：`/zombiesense impressions` 里立刻没有这枚印象。
+5. 会拆僵尸·寻路：建一间四周是木板 / 圆石墙（至少 2 格高）、没有门的小屋，自己站进去；
+   `/zombiesense breakers` 开启后用 `/zombiesense spawnpack 4` 在屋外生成僵尸。
+   - 预期：僵尸不绕圈，直接顶到墙上开始拆（裂纹、音效、挥手），先拆脚那格再拆头那格，拆穿后进来；
+     拆一个硬度 2 的方块约 8 秒。`breakers` 关闭时刷出的僵尸绝大多数只会围着屋子转。
+5b. 会拆僵尸·完全被围住的村民：用木板把村民围成 2 格高的箱子（不留缝、僵尸眼睛看不到村民），
+    `/zombiesense breakers true` 后在 35 格内生成僵尸（刷怪蛋 / `spawnpack` / `/summon`）。
+    - 预期：围板全是木板（可拆）时，僵尸会隔板锁定这名看不见的村民并走来拆围板，拆出能站进去的缺口后攻击村民；
+      `breakers` 关闭时刷出的普通僵尸仍按原版要求视线，不会盯上这名村民。
+    - 对照（不要全透视）：把围板换成黑曜石 / 铁块等不可拆方块后，僵尸不应隔墙锁定里面的村民。
+6. 会拆僵尸·坚持拆完：拆到一半时从另一侧用箭 / 击退把它的目标换掉，或让它被击退几格。
+   - 预期：它回到同一块方块前从原进度继续拆，不会换一块或放弃；被击退超过 5 秒够不着才会放弃。
+7. 对照：屋前单独放一个方块（脚下实心、头顶空）。
+   - 预期：会拆僵尸**跳过去**而不是拆它；换成箱子当障碍则会连箱子一起拆掉，物品洒一地。
+8. 非困难难度下用**木门**关屋子：开启 `breakers` 后的僵尸同样会把木门拆掉（原版在非困难下只会顶着门）。
+9. 用 `/forceload add` 在远处再开一片区域并放僵尸：
+   - 预期：`/zombiesense status` 显示 2 个互不相干的群，印象点不跨群共享。
+10. 含破坏寻路·同预算选最薄的墙：小屋一半用木板（硬度 2）、一半用泥土（0.5）砌两格高，自己在屋里，屋外生成会拆僵尸。
+    - 预期：它去拆泥土那面，而不是木板；把屋子周围清出一条明显更近的绕路时它改为绕路。
+11. 含破坏寻路·只在追 / 找时生效：`/zombiesense breakers` 开着，白天在空地上生成僵尸（没目标、没印象点）。
+    - 预期：它们游荡时**不会**拆脚下 / 面前的泥土。
+12. 含破坏寻路·竖直：挖一个 3 格深的坑把自己埋进去（留 2 格高空间站人，顶上封泥土），地面上的会拆僵尸
+    失去目标后（留下印象点）或透过开口看到你时：
+    - 预期：它先拆**脚下**的方块垂直下降（或 45° 斜向下挖），最后拆到你的位置；反之你站在地面、它在坑里时，
+      它拆头顶上方那格 + 下一列脚 / 头，做 45° 台阶上来。
+13. 拆光源：`/zombiesense breakers` 开着，在几只游荡僵尸旁边插火把（地面 / 墙上各一支）。
+    - 预期：没事可做的会拆僵尸走过去把火把拆掉（火把作为物品掉落），`/zombiesense lights false` 后不再拆；
+      有目标或印象点时不会去拆。`breakers` 关闭时刷出的普通僵尸对火把视而不见。
+14. 掉落：`/zombiesense drops false` 后让会拆僵尸拆一面泥土墙或火把。
+    - 预期：方块直接消失不掉落；`/zombiesense drops true`（或重进世界）后恢复掉落。
+
+15. 主手吸方块：`/zombiesense breakers true`，再刷一只僵尸（如用刷怪蛋），朝它脚边扔几个方块（如 2 个云杉木板）。
+    - 预期：**所有**新刷的会拆僵尸都必然捡起方块，而不是约一半会捡；站远一点扔（与僵尸碰撞箱相距 1 格多一点）也能捡到
+      （拾取范围和玩家一样）。让它拆一面泥土墙（掉落开着），捡起第一块泥土后会**继续吸取**其余泥土掉落物，
+      主手那一组数量增加直到 64；用 F3 + 对准它或杀死它（捡来的东西必掉）可以核对数量。
+      `stackPickup=false` 时仍然只捡一块；普通（不会拆的）僵尸拾取行为保持原版。
+16. 搭桥：挖一条 4 格宽、至少 5 格深的沟（或用岩浆 / 水沟），自己站沟对面，让手里有一组泥土的会拆僵尸看到你
+    （可先用命令给它泥土：`/data merge entity <僵尸> {HandItems:[{id:"minecraft:dirt",count:64},{}]}`）。
+    - 预期：它在沟边停下、挥手，一格一格把桥搭过来，主手泥土相应减少；`/zombiesense build false` 后不再搭。
+    - 对照：沟只有 2～3 格深时它会直接跳下去而不是搭桥（跳下去更便宜）。
+17. 45° 斜坡 / 垂直搭柱：搭一个 6 格高的平台站上去，分别试“平台边缘能斜着上去”和“正上方”两种站位。
+    - 预期：斜坡是一格高一格地垫上来；正上方时它原地起跳、在脚下放方块，一层一层往上垒。
+18. breakers 持久化（v0.4.2）：`/zombiesense breakers true`，聊天栏应提示已写入配置 `forceAllBreakers`。
+    退出并重新启动游戏（不再敲命令），检查 `config/zombiesense-local.toml` 里是 `forceAllBreakers = true`，
+    `/zombiesense status` 显示“新刷新的僵尸全部会拆：开启”，新刷的僵尸会拆、会捡。再执行 `/zombiesense breakers false`：
+    配置变回 `false`，重启后仍为关闭。
+19. breaker 必定披甲（v0.4.3）：`/zombiesense breakers true` 后，用刷怪蛋 / `/summon zombie` 连续生成 10 只以上新僵尸
+    （简单或普通难度也可以；自然生成 / 增援同理）。
+    - 预期：**每一只**都至少带一件护甲（困难下大约 3/4 会是四件套）；材质按 皮革/铜/金 → 锁链/铁/钻石 分布，偶尔带附魔；
+      已经站在世界里的僵尸（包括区块加载回来的）不会突然多出护甲。
+    - 对照：`/zombiesense spawnpack 10`、溺尸、僵尸猪灵**不会**因此披甲（这些原本就不经过原版披甲判定）；
+      `/zombiesense breakers false` 后再刷，披甲回到原版概率（普通开局可以很久都不见甲）；重启后开关与披甲仍按配置。
+20. 拆火把稳定性（v0.4.3）：`/zombiesense breakers true`，在空地上让几只没事可做的会拆僵尸从不同方向靠近一支火把
+    （可只放一支，再分别从北 / 南 / 东 / 西侧刷僵尸）。
+    - 预期：从各个方向都会走到火把旁边立刻拆掉（不再出现“到了旁边站 10 秒 / 转头走开”）；再试墙上火把，
+      以及隔着一道墙 / 栅栏、明显走不到的火把——后者不会因为这次放宽而在走不到的情况下被够到
+      （最多 10 秒后放弃、拉黑 30 秒）。
+21. 原版优先与拆／搭兜底（v0.4.5，必须先备份存档、用副本）：先把副本配置的 `shareRange` 调为 `35`、
+    `sharedPathLength` 调为 `0`、`seekPathLength` 调为 `35`；重启后 `/zombiesense pathstats reset`。
+    在开阔地让 breaker 追你，走一段没有墙的路线，再进入木板／圆石小屋躲好，最后试一条沟和一处隔着水或岩浆的缺口。
+    - 预期：开阔追击时 `/zombiesense pathstats` 的“重型启动”不增加（原版直接到达）；进屋后原版先失败，
+      随后兜底启动，僵尸仍会拆开墙进来；沟边的搭桥仍会执行。`pathstats` 里“延后”不是错误，下一段导航重试后
+      应逐只获得机会，“退避跳过”不会带来额外重型启动。
+22. 兜底上限（v0.4.5）：在副本里临时把 `heavyPathSearchesPerTick` 设为 `1`、`heavyPathMaxVisitedNodes` 设为较小值
+    （例如 `64`），在 8 只以上 breaker 都被墙挡住时观察 `pathstats`。
+    - 预期：同 tick 不会有多只一起启动超限搜索；不够预算时可能拆得慢或暂时放弃，但不会每 tick 无限重算。
+    调回默认后重新测试，复杂缺口的通过率应恢复；这只是性能调节旋钮，不是越省越好。
+23. 总开关（v0.4.5）：让一只 breaker 正在拆墙／搭桥，临时设 `enabled=false`（需要重载配置时先做一次同配置重启测试）。
+    - 预期：已有的挖掘／放置动画停止，寻印象与拆光源停下，新的寻路只走原版；重新开启后新加入世界的僵尸恢复
+      本 mod 的行为。不要用“清空存档实体”来验证这一项。
+
+## 5. 构建
+
+```bat
+set JAVA_HOME=<JDK 25>   （本机可用 Minecraft 自带的 .minecraft\runtime\java-runtime-epsilon）
+gradlew.bat build
+```
+
+产物：`build/libs/zombiesense-0.4.5.jar`，复制进实例的 `mods/` 即可（替换旧版 jar，别留两份；26.3 实例）。
+本 mod 的 Mixin 有五组：`WalkNodeEvaluatorMixin` + `NodeEvaluatorAccessor`（含破坏寻路 + 搭路节点），
+`PathFinderMixin`（v0.4.5：只在原版真实搜索失败／不完整后启动受限额的拆搭兜底），
+`NearestAttackableTargetGoalMixin` + `TargetGoalAccessor` + `TargetingConditionsAccessor`（会拆僵尸隔可拆方块索敌），
+`MobMixin`（主手吸方块、拾取范围），`MobArmorMixin`（breaker 下原版披甲判定默认通过，v0.4.3），
+都在 `zombiesense.mixins.json` 里登记；
+不需要访问转换器、不需要额外依赖（MixinExtras 0.5.5 随 NeoForge 26.3 提供）；自带一个数据文件
+`data/zombiesense/tags/block/light_sources.json`（方块标签）。`gradlew.bat policyTest` 运行额度和退避的纯策略自检，
+不启动游戏。
+
+## 6. 已知边界
+
+- **v0.4.5 的原版优先兜底尚未经过游戏内验证**：已通过主源码编译、构建、Mixin 目标签名核对和纯策略自检；也按
+  26.3 的 `PathFinder` / `PathNavigation` / `Path` 源码核对了缓存短路、真实搜索返回点、节点上限和 `canReach`。
+  真正的 TPS、拆墙／搭桥通过率与额度是否合适仍需按第 4 节第 21～23 步在副本中验收；本版本没有启动游戏做实测。
+- 升级 v0.4.5 不会改写已有 `config/zombiesense-local.toml`。如果里面仍然是 `shareRange=48`、`sharedPathLength=72`
+  或 `seekPathLength=48`，那些值会继续生效；要完全按原版 35 格口径对照，需要手动改这三个新默认对应值并重启。
+  `sharedPathLength` 只在 `vanillaFirstPathfinding=false` 时参与，旧策略不会因为升级自动消失。
+- 兜底不是无延迟保证：每维度每 tick 的启动额度、每只僵尸的成功／失败冷却和全局节点上限都会让拆／搭比旧版更迟或
+  更容易放弃复杂缺口。可先保持默认 1／560／35 验证；需要放宽时逐项调，不要一次全拉满。只有普通路线都卡、且调高
+  额度仍不能解决时，才说明瓶颈在僵尸数量／其他模组，而不是兜底预算。
+- **v0.4.1 的“会拆僵尸必然能捡 + 拾取范围同玩家”尚未经过游戏内验证**：依据是 2026-12-25 的测试存档
+  （`僵尸搭路测试`）里的那只僵尸 `CanPickUpLoot: 0`、脚边 0.3 格有 2 个云杉木板，以及 26.3 的 `Mob` / `Player` /
+  `Zombie` 源码；只通过编译 + 对照源码的离线检查，请按第 4 节第 15 步复验。
+- **v0.4.2 的 breakers 持久化尚未经过游戏内验证**：只通过编译和 NeoForge 26.3 的 `ModConfigSpec` / `LoadedConfig`
+  源码核对（`ConfigValue.set` + `ModConfigSpec.save` → 写回 `config/zombiesense-local.toml`），请按第 4 节第 18 步复验。
+  `lights` / `drops` / `build` 三个命令仍是运行期覆盖，重启后恢复各自配置项；`breakers` 从 v0.4.2 起长期有效。
+- **v0.4.3 的“breaker 必定披甲 + 拆火把够得着修正”尚未经过游戏内验证**：只通过编译、对照 26.3 的
+  `PathFinder` / `WalkNodeEvaluator` / `BreakDoorGoal` / `Mob#populateDefaultEquipmentSlots` / `Zombie#finalizeSpawn`
+  源码，以及测试存档 `僵尸搭路测试` 的坐标 + 离线复算；请按第 4 节第 19～20 步复验。披甲只改原版
+  `Mob#populateDefaultEquipmentSlots` 的“是否披甲”门槛（`MobArmorMixin`，breaker 开关 + 僵尸），只在原本会跑这一步
+  披甲判定的生成流程里生效：已存在 / 区块加载回来的僵尸不变，溺尸、僵尸猪灵、转化、`spawnpack` 这些原本不经过该判定
+  的路径不受影响；没确认可达的远处火把仍可能被“尝试”到 10 秒后放弃（见 1.11 第 2 点末）。
+- v0.4.0 的搭路尚未经过游戏内验证，只通过 26.3.0.119 的编译和对照 26.3 源码的离线检查；请按第 4 节第 16～17 步验收。
+- 搭路的 A* 不知道手里还剩几块：路径可能规划出多于持有数量的搭建格，方块用完后的下一次寻路会改道。
+- 搭路只在会拆僵尸**追逐目标或走向印象点**时启用（与含破坏寻路一致）；游荡的僵尸不会搭路。
+- 每放一块方块都会让原版追击 / 印象 Goal 重新寻路一次，长距离搭桥时寻路次数会增加（每次仍是原版预算）。
+- 配置文件名在 26.3 下是 `zombiesense-local.toml`，v0.3.0 的 `zombiesense-common.toml` 不再被读取。
+- 「群」只覆盖强加载（实体可 tick）区块；僵尸追随玩家跑出这片区域后**会离开群**（不再共享）。
+- 共享目标是「直接设成同一个敌人」，因此群内僵尸会在没有视线时也知道目标当前位置（这是需求要的共享效果，
+  不是透视：它们仍只能用原版寻路接近）。
+- 印象只在“脱离索敌”时产生，所以一直被盯着的目标不会留下印象点；所有僵尸都失去目标后才会有。
+- 不活跃印象点的位置来自目标实体本身；如果目标实体已卸载（离开加载区）则取不到位置，只计数不更新。
+- 印象点不持久化；服务器重启 / 重进世界会清空。
+- 不做跨维度共享：每个维度的群、印象互相独立。
+- 会拆僵尸只看 `canBreakDoors` 属性；僵尸猪灵不算。被拆方块默认按原版掉落（`breakDrops` / `/zombiesense drops`），
+  箱子等容器里的物品始终会洒出来。
+- 含破坏寻路的代价是启发式的：竖直上 / 下的 45° 移动把“跳起净空”算在目的地节点上，同一位置若先从别的方向
+  生成过节点，这一格的代价会少算一块；只影响选路倾向，不影响拆除行为。
+- 很远（数十格）的地下目标可能用完原版搜索预算，A* 退回“走到最近可达点”的部分路径；追逐 / 寻印象 Goal 会一段一段续路。
+- `mobGriefing = false` 时会拆僵尸不拆任何方块（与原版拆门一致）。
+- v0.4.5 的普通追击按原版口径（跟随范围 × 16；默认 35 → 560 节点）。含拆／搭的分支只在对原版失败／不完整的
+  兜底中运行，并额外受 `heavyPathMaxVisitedNodes`（默认 560，且不超过本次原版请求上限）、`heavyPathMaxLength`
+  （默认 35，且不超过本次请求长度）和每 tick 启动额度约束。预算内仍找不到“到达”节点时，可能返回更近的部分路径，
+  由追击／寻印象 Goal 按节奏继续；兜底没有改善就保留原版结果并按失败退避。
+- 会拆僵尸的隔障索敌只认 `BreakerZombies.isBreakable`（有碰撞、非流体、硬度在 `[0, breakableMaxHardness]` 内）的挡路方块；
+  线上只要夹一块不可拆方块（铁块 / 黑曜石 / 硬度超限）就不算“看得见”。`destroySpeed < 0`（基岩等）也不算可拆。
+- 会拆僵尸的隔障索敌绕过了 `TargetingConditions` 的裸视线检查，但原版 `TargetGoal` 对 `mustSee=true` 的目标（玩家 / 铁傀儡 / 海龟）
+  仍然有“看不见 60 tick 就放弃”的保留期：到时会丢失目标并留下印象点，由寻印象 Goal 接力（村民目标 `mustSee=false`，不受此限）。
+- v0.3.0 的含破坏寻路与隔障索敌已在用户存档里验证：会拆僵尸会锁定被大块金合欢木包住的村民并挖进去。
+  2026-12-19 17:35 的“矮洞头顶净空误判”（`getPathTypeOfMob` 的 `OPEN` 压缩）修复**尚未经过游戏内验证**，
+  只通过编译和离线复算——存档里那 5 只卡在 `(-64,-50..-51,-29..-30)` 的僵尸，复算的下一步是先拆 `(-64,-50,-31)`。
+
+## 7. 与旧版「僵尸群智」的关系
+
+旧项目仍然保留在上级工作区 `复刻僵尸意识/`（v2.4 + v2.5 设计文档）。本项目是平行的新实现，
+mod id 不同（`zombiesense` vs `zombiehorde`），两个 jar 不要同时放进 `mods/`。
+
+## 8. 版本管理与发布
+
+- 仓库：[dev-lhl/zombiesense](https://github.com/dev-lhl/zombiesense)（私有）。
+- **v0.4.5 是首个有源码提交和标签的基线**：标签为 `v0.4.5`，内容对应本 README、源码、构建脚本与测试。
+  更早版本没有可核对的源码历史，不能把 v0.4.5 的提交倒推成旧版本源码。
+- 每个版本使用不可变的 `v<版本号>` 标签，并把可由该标签复现的 jar 与校验值附到对应 GitHub Release。
+  `build/libs` 只是构建输出，不应当作长期归档；`clean` 会删除它。
+- v0.4.3 的旧 jar 在没有源码快照的前提下单独放进 [legacy-artifacts](legacy-artifacts/README.md)，明确标注不可由当前源码复现。
+- 提交 / 发布顺序：先让 `gradle.properties` 的 `mod_version` 与 `CHANGELOG.md` 一致 → 构建与自检 → 提交 →
+  打 `v<版本号>` 标签 → 推送 `main` 与标签 → 创建 GitHub Release 附件。不要覆盖已推送的版本标签。

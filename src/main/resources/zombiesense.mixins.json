@@ -1,0 +1,18 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.zombiesense.mixin",
+  "mixins": [
+    "MobArmorMixin",
+    "MobMixin",
+    "NearestAttackableTargetGoalMixin",
+    "NodeEvaluatorAccessor",
+    "PathFinderMixin",
+    "TargetGoalAccessor",
+    "TargetingConditionsAccessor",
+    "WalkNodeEvaluatorMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
