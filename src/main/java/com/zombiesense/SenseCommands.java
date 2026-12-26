@@ -104,9 +104,10 @@ public final class SenseCommands {
                 .withStyle(ChatFormatting.GRAY), false);
         final boolean vanillaFirst = SenseConfig.VANILLA_FIRST_PATHFINDING.get();
         final String pathLine = String.format(
-                "  寻路策略：%s；重型兜底每维度每 tick %d 次、最多 %d 节点 / %.0f 格",
+                "  寻路策略：%s；重型兜底每维度每 tick 最多 %d 次、最小间隔 %d tick、最多 %d 节点 / %.0f 格",
                 vanillaFirst ? "原版优先 + 局部兜底" : "旧策略：每次直接重型寻路",
                 SenseConfig.HEAVY_PATH_SEARCHES_PER_TICK.get(),
+                SenseConfig.HEAVY_PATH_MIN_START_INTERVAL_TICKS.get(),
                 SenseConfig.HEAVY_PATH_MAX_VISITED_NODES.get(),
                 SenseConfig.HEAVY_PATH_MAX_LENGTH.get());
         context.getSource().sendSuccess(() -> Component.literal(pathLine).withStyle(ChatFormatting.GRAY), false);

@@ -61,9 +61,15 @@ public final class SenseConfig {
             .defineInRange("heavyPathMaxVisitedNodes", 560, 32, 4096);
 
     public static final ModConfigSpec.IntValue HEAVY_PATH_SEARCHES_PER_TICK = BUILDER
-            .comment("v0.4.5 每个维度每 tick 最多启动几次重型兜底搜索；0 = 不兜底，只保留原版寻路。",
+            .comment("每个维度每 tick 最多启动几次重型兜底搜索；0 = 不兜底，只保留原版寻路。",
                     "拿不到额度的请求不记失败，下次导航重试再申请；避免一群僵尸在同一 tick 一起跑重型 A*。")
             .defineInRange("heavyPathSearchesPerTick", 1, 0, 32);
+
+    public static final ModConfigSpec.IntValue HEAVY_PATH_MIN_START_INTERVAL_TICKS = BUILDER
+            .comment("两次获准启动重型兜底之间至少间隔多少 tick。默认 2，与 heavyPathSearchesPerTick=1 配合，",
+                    "每个维度最多每 2 tick 启动一次。若每 tick 次数大于 1，则在获准的同一 tick 最多启动该次数，",
+                    "之后仍须等待这个间隔；设为 1 恢复旧的每 tick 独立额度。")
+            .defineInRange("heavyPathMinStartIntervalTicks", 2, 1, 1200);
 
     public static final ModConfigSpec.BooleanValue SEEK_IMPRESSIONS = BUILDER
             .comment("没有自身目标的僵尸，是否朝最近的印象点（活跃或不活跃都算）移动。")

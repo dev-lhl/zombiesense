@@ -8,8 +8,8 @@ package com.zombiesense;
  */
 final class RetryBackoff {
 
-    static final long HEAVY_FAILURE_BASE_TICKS = 40L;
-    static final long HEAVY_FAILURE_MAX_TICKS = 1200L;
+    static final long HEAVY_FAILURE_BASE_TICKS = 200L;
+    static final long HEAVY_FAILURE_MAX_TICKS = 6000L;
     static final long HEAVY_SUCCESS_BASE_TICKS = 20L;
     static final long SEEK_FAILURE_BASE_TICKS = 100L;
     static final long SEEK_FAILURE_MAX_TICKS = 1200L;
@@ -19,7 +19,7 @@ final class RetryBackoff {
     private RetryBackoff() {
     }
 
-    /** 重型兜底连续失败后的等待：40、80、160、320、640、1200… tick。 */
+    /** 重型兜底连续失败后的等待：200、400、800、1600、3200、6000… tick；抖动另行叠加。 */
     static long heavyFailureDelay(int failures) {
         int steps = Math.max(0, Math.min(5, failures - 1));
         return Math.min(HEAVY_FAILURE_MAX_TICKS, HEAVY_FAILURE_BASE_TICKS << steps);

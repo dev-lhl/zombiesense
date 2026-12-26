@@ -125,8 +125,9 @@ public final class PathFallback {
         }
 
         int perTick = SenseConfig.HEAVY_PATH_SEARCHES_PER_TICK.get();
+        int minStartInterval = SenseConfig.HEAVY_PATH_MIN_START_INTERVAL_TICKS.get();
         PerTickQuota quota = QUOTAS.computeIfAbsent(level, ignored -> new PerTickQuota());
-        if (!quota.tryAcquire(now, perTick)) {
+        if (!quota.tryAcquire(now, perTick, minStartInterval)) {
             STATS.deferred++;
             return normal;
         }
