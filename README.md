@@ -1,4 +1,4 @@
-# 僵尸感知 | Zombie Sense v0.4.7
+# 僵尸感知 | Zombie Sense v0.4.8
 
 Minecraft **26.3** + NeoForge **26.3.0.119** 的僵尸共享索敌机制 + “会拆僵尸” + 主动拆光源 + 主手吸方块 / 搭路。
 
@@ -13,6 +13,7 @@ v0.4.3 在 breaker 开关下把原版“是否披甲”的判定默认设为通�
 v0.4.5 把 breaker 的拆／搭寻路改成**原版优先、失败后局部兜底**，补上每次启动额度、节点上限、失败退避和统计；默认索敌／寻路预算回到原版 35 格（见 1.12）。
 v0.4.6 进一步限流：每个维度最多每 2 tick 启动一次重型兜底，连续失败的退避档位提高到原来的 5 倍（见 1.13）。
 v0.4.7 把重型兜底的失败等待固定为 100 tick（5 秒），不再随失败次数增长；仍叠加 0–15 tick 抖动（见 1.14）。
+v0.4.8 把该固定失败冷却调整为 200 tick（10 秒），仍叠加 0–15 tick 抖动（见 1.15）。
 
 ## 1. 这个版本做了什么
 
@@ -333,6 +334,12 @@ A* 不记录“手里还剩几块”，所以一条路径里可能规划出比�
 成功后的 20 tick 冷却、`heavyPathMinStartIntervalTicks=2` 的启动间隔、`SeekImpressionGoal` 的指数失败退避
 以及原版寻路都没有改。v0.4.6 的 5 倍退避记录保留在 [CHANGELOG](CHANGELOG.md) 中，v0.4.7 起由本节规则取代。
 
+### 1.15 v0.4.8：固定失败冷却调整为 10 秒
+
+重型兜底失败后的固定基础等待从 100 tick 调整为 **200 tick（10 自然秒）**，仍叠加 0–15 tick 确定性抖动，
+实际间隔为 200–215 tick（10–10.75 秒）。成功冷却、印象点寻路失败退避、每 2 tick 最多启动一次的间隔
+以及其他行为不变。
+
 ## 2. 配置
 
 文件：`config/zombiesense-local.toml`（首次启动自动生成）。默认值即需求数字。
@@ -486,11 +493,11 @@ A* 不记录“手里还剩几块”，所以一条路径里可能规划出比�
 23. 总开关（v0.4.5）：让一只 breaker 正在拆墙／搭桥，临时设 `enabled=false`（需要重载配置时先做一次同配置重启测试）。
     - 预期：已有的挖掘／放置动画停止，寻印象与拆光源停下，新的寻路只走原版；重新开启后新加入世界的僵尸恢复
       本 mod 的行为。不要用“清空存档实体”来验证这一项。
-24. 启动间隔与固定失败冷却（v0.4.7，副本）：保持 `heavyPathSearchesPerTick=1`、
+24. 启动间隔与固定失败冷却（v0.4.8，副本）：保持 `heavyPathSearchesPerTick=1`、
     `heavyPathMinStartIntervalTicks=2`，把 `heavyPathMaxVisitedNodes` 暂时设为较小值（例如 `64`），
     让 8 只以上 breaker 同时被墙挡住。先 `/zombiesense pathstats reset`，观察至少 60 tick 后再看 `pathstats`。
     - 预期：任意连续 2 tick 内最多增加 1 次“重型启动”；拿不到额度的请求表现为“额度延后”，不报错。
-      重型兜底失败后应跳过约 100–115 tick；继续失败也不会把等待拉长到分钟级。这只是限流生效的迹象，
+      重型兜底失败后应跳过约 200–215 tick；继续失败也不会把等待继续拉长。这只是限流生效的迹象，
       不证明卡顿已经消失，也不能替代原版寻路／客户端耗时的测量。
     - 要恢复旧的启动频率，可在副本中把 `heavyPathMinStartIntervalTicks` 设为 `1` 做对照；不要同时更改
       多个变量。说明：固定失败冷却与启动间隔都只作用于重型兜底；成功冷却、原版搜索和其他 AI 不变。
@@ -502,7 +509,7 @@ set JAVA_HOME=<JDK 25>   （本机可用 Minecraft 自带的 .minecraft\runtime\
 gradlew.bat build
 ```
 
-产物：`build/libs/zombiesense-0.4.7.jar`，复制进实例的 `mods/` 即可（替换旧版 jar，别留两份；26.3 实例）。
+产物：`build/libs/zombiesense-0.4.8.jar`，复制进实例的 `mods/` 即可（替换旧版 jar，别留两份；26.3 实例）。
 本 mod 的 Mixin 有五组：`WalkNodeEvaluatorMixin` + `NodeEvaluatorAccessor`（含破坏寻路 + 搭路节点），
 `PathFinderMixin`（v0.4.5：只在原版真实搜索失败／不完整后启动受限额的拆搭兜底），
 `NearestAttackableTargetGoalMixin` + `TargetGoalAccessor` + `TargetingConditionsAccessor`（会拆僵尸隔可拆方块索敌），
@@ -517,7 +524,7 @@ gradlew.bat build
 - **v0.4.5 的原版优先兜底尚未经过游戏内验证**：已通过主源码编译、构建、Mixin 目标签名核对和纯策略自检；也按
   26.3 的 `PathFinder` / `PathNavigation` / `Path` 源码核对了缓存短路、真实搜索返回点、节点上限和 `canReach`。
   真正的 TPS、拆墙／搭桥通过率与额度是否合适仍需按第 4 节第 21～23 步在副本中验收；本版本没有启动游戏做实测。
-- **v0.4.7 的每 2 tick 启动间隔与固定 100 tick 失败冷却尚未经过游戏内验证**：已通过编译和纯策略自检，
+- **v0.4.8 的每 2 tick 启动间隔与固定 200 tick 失败冷却尚未经过游戏内验证**：已通过编译和纯策略自检，
   请按第 4 节第 24 步在副本核对。它们限制的是重型兜底启动频率和失败重试频率，不改变原版搜索、成功冷却、索敌或其余 AI，
   不能据此保证 TPS 恢复或一定减轻卡顿。
 - 升级 v0.4.5 不会改写已有 `config/zombiesense-local.toml`。如果里面仍然是 `shareRange=48`、`sharedPathLength=72`

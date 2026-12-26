@@ -59,7 +59,7 @@ public final class PolicySelfTest {
 
     private static void heavyFailureCooldownIsFixed() {
         for (int attempt = 1; attempt <= 10; attempt++) {
-            equal(100L, RetryBackoff.heavyFailureDelay(),
+            equal(200L, RetryBackoff.heavyFailureDelay(),
                     "heavy failure cooldown must stay fixed at attempt " + attempt);
         }
         equal(20L, RetryBackoff.heavySuccessDelay(), "heavy success retry delay");

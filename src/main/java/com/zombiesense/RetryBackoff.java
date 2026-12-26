@@ -8,7 +8,7 @@ package com.zombiesense;
  */
 final class RetryBackoff {
 
-    static final long HEAVY_FAILURE_COOLDOWN_TICKS = 100L;
+    static final long HEAVY_FAILURE_COOLDOWN_TICKS = 200L;
     static final long HEAVY_SUCCESS_BASE_TICKS = 20L;
     static final long SEEK_FAILURE_BASE_TICKS = 100L;
     static final long SEEK_FAILURE_MAX_TICKS = 1200L;
@@ -18,7 +18,7 @@ final class RetryBackoff {
     private RetryBackoff() {
     }
 
-    /** 重型兜底失败后的固定等待：100 tick（5 秒）；不随失败次数增长，抖动另行叠加。 */
+    /** 重型兜底失败后的固定等待：200 tick（10 秒）；不随失败次数增长，抖动另行叠加。 */
     static long heavyFailureDelay() {
         return HEAVY_FAILURE_COOLDOWN_TICKS;
     }
