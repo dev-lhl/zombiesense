@@ -263,7 +263,6 @@ public final class PathFallback {
     private static final class AttemptState {
         Vec3 progressAnchor;
         int stalledChecks;
-        int failures;
         long nextAttemptTick;
 
         AttemptState(Vec3 progressAnchor) {
@@ -271,14 +270,12 @@ public final class PathFallback {
         }
 
         void recordFailure(long now, int seed) {
-            this.failures = Math.min(30, this.failures + 1);
-            long delay = RetryBackoff.heavyFailureDelay(this.failures)
+            long delay = RetryBackoff.heavyFailureDelay()
                     + RetryBackoff.jitter(seed, RetryBackoff.HEAVY_JITTER_TICKS);
             this.nextAttemptTick = now + delay;
         }
 
         void recordSuccess(long now, int seed) {
-            this.failures = 0;
             this.nextAttemptTick = now + RetryBackoff.heavySuccessDelay()
                     + RetryBackoff.jitter(seed, RetryBackoff.HEAVY_JITTER_TICKS);
         }

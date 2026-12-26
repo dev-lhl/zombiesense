@@ -16,7 +16,7 @@ public final class PolicySelfTest {
         quotaEnforcesMinimumStartInterval();
         quotaAllowsBurstPerAllowedTickThenWaits();
         quotaRefusesDisabledLimit();
-        heavyFailureBackoffGrowsAndCaps();
+        heavyFailureCooldownIsFixed();
         seekFailureBackoffStartsOnlyAfterThreeMisses();
         jitterIsDeterministicAndBounded();
         System.out.println("PolicySelfTest: " + checks + " checks passed");
@@ -57,13 +57,11 @@ public final class PolicySelfTest {
         check(!quota.tryAcquire(9L, 1, -1), "negative interval should never grant");
     }
 
-    private static void heavyFailureBackoffGrowsAndCaps() {
-        long[] expected = {200L, 400L, 800L, 1600L, 3200L, 6000L, 6000L, 6000L};
-        for (int failures = 1; failures <= expected.length; failures++) {
-            equal(expected[failures - 1], RetryBackoff.heavyFailureDelay(failures),
-                    "heavy failure backoff at failure " + failures);
+    private static void heavyFailureCooldownIsFixed() {
+        for (int attempt = 1; attempt <= 10; attempt++) {
+            equal(100L, RetryBackoff.heavyFailureDelay(),
+                    "heavy failure cooldown must stay fixed at attempt " + attempt);
         }
-        equal(6000L, RetryBackoff.heavyFailureDelay(30), "heavy failure cap");
         equal(20L, RetryBackoff.heavySuccessDelay(), "heavy success retry delay");
     }
 
