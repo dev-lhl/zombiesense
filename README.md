@@ -643,7 +643,7 @@ mod id 不同（`zombiesense` vs `zombiehorde`），两个 jar 不要同时放�
 
 ## 8. 版本管理与发布
 
-- 仓库：[dev-lhl/zombiesense](https://github.com/dev-lhl/zombiesense)（私有）。
+- 仓库：[dev-lhl/zombiesense](https://github.com/dev-lhl/zombiesense)（公开，MIT License，见 [LICENSE](LICENSE)）。
 - **v0.4.5 是首个有源码提交和标签的基线**：标签为 `v0.4.5`，内容对应本 README、源码、构建脚本与测试。
   更早版本没有可核对的源码历史，不能把 v0.4.5 的提交倒推成旧版本源码。
 - 每个版本使用不可变的 `v<版本号>` 标签，并把可由该标签复现的 jar 与校验值附到对应 GitHub Release。
@@ -651,3 +651,11 @@ mod id 不同（`zombiesense` vs `zombiehorde`），两个 jar 不要同时放�
 - v0.4.3 的旧 jar 在没有源码快照的前提下单独放进 [legacy-artifacts](legacy-artifacts/README.md)，明确标注不可由当前源码复现。
 - 提交 / 发布顺序：先让 `gradle.properties` 的 `mod_version` 与 `CHANGELOG.md` 一致 → 构建与自检 → 提交 →
   打 `v<版本号>` 标签 → 推送 `main` 与标签 → 创建 GitHub Release 附件。不要覆盖已推送的版本标签。
+
+## 9. 许可证
+
+本项目采用 [MIT License](LICENSE)。任何人可以自由使用、复制、修改、合并、发布、分发、再授权和销售本软件的副本，
+前提是在所有副本或实质部分中保留版权声明和许可声明。本软件按"原样"提供，不附带任何形式的担保。
+
+`TEMPLATE_LICENSE.txt` 是 NeoForged MDK 模板自带的许可声明（Copyright (c) 2023 NeoForged project），
+仅覆盖模板文件本身，与本项目源码的 MIT 许可独立。
