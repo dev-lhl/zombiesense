@@ -8,6 +8,7 @@
     "NearestAttackableTargetGoalMixin",
     "NodeEvaluatorAccessor",
     "PathFinderMixin",
+    "TargetGoalMixin",
     "TargetGoalAccessor",
     "TargetingConditionsAccessor",
     "WalkNodeEvaluatorMixin"

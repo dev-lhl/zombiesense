@@ -17,9 +17,9 @@ import net.neoforged.neoforge.common.CommonHooks;
  * “会拆僵尸”拆掉挡路方块：含破坏的寻路（{@link BreakPathfinding}）把硬度 ≤ 3 的实心方块当成可走，
  * 僵尸走到跟前会被挡住，本 Goal 接手把它拆掉。
  *
- * <p>只在<b>追逐目标或走向印象点</b>时工作（与寻路条件一致，见 {@link BreakerZombies#canBreakNow}）。
+ * <p>只在<b>追逐目标或走向路径点</b>且玩家距离不超过 35 格时工作（与寻路条件一致，见 {@link BreakerZombies#canBreakNow}）。
  * 做法照搬原版 {@code BreakDoorGoal}：看当前路径接下来的几个节点，节点上（脚 / 头两格）有可拆方块且在够得着的
- * 范围内就开始拆，期间占用 MOVE + LOOK，原版追击 / 游荡 / 印象 Goal 自动让位；原版寻路器不中断，
+ * 范围内就开始拆，期间占用 MOVE + LOOK，原版追击 / 游荡 / 路径点 Goal 自动让位；原版寻路器不中断，
  * 僵尸会一边顶着方块一边拆，拆完自动继续走。</p>
  *
  * <p>两格高的僵尸配合三类竖直移动：路径下一节点比当前高（45° 上）时，先拆<b>头顶上方</b>那格作为跳起的净空；

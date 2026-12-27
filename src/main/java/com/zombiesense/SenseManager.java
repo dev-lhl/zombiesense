@@ -11,8 +11,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.WeakHashMap;
 
-import javax.annotation.Nullable;
-
 import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
@@ -24,12 +22,15 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.ai.goal.WrappedGoal;
+import net.minecraft.world.entity.ai.goal.target.HurtByTargetGoal;
 import net.minecraft.world.entity.monster.zombie.Zombie;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.phys.Vec3;
 
 /**
- * 每个服务端维度一份：维护“强加载区块连成的群”和群内共享的索敌印象。
+ * 每个服务端维度一份：维护“强加载区块连成的群”和群内共享的路径点。
  *
  * <p>区块术语：原版 {@code ChunkLevel} 把完整加载的区块再分为</p>
  * <ul>
@@ -40,10 +41,10 @@ import net.minecraft.world.phys.Vec3;
  * 逐块用 {@link ServerLevel#areEntitiesActuallyLoadedAndTicking(ChunkPos)} 校验；相邻只认共边
  * （上下左右），<b>斜角不算相邻</b>——区块是正方形，只碰到一个角不能叫连成一片。</p>
  *
- * <p>印象只在目标<b>脱离索敌</b>时诞生（{@link #onTargetLost}）；目标再次被直接索敌（含群内共享）时它的印象
- * <b>立刻销毁</b>（{@link #forgetImpression}）——路径点只在没人盯着目标时才有意义。每 tick 只做便宜的事：
- * 清理已死亡目标的印象、推进印象的“活跃跟踪 → 不活跃 → 销毁”生命周期、调试粒子（每 10 tick 一次）。
- * 到刷新周期才重建群、重建成员并做周期性目标共享。</p>
+ * <p>v0.4.9 起每个群、每个目标最多保留一枚静态路径点：只有群内所有僵尸都不再以该目标为目标时创建，
+ * 从创建起保留 {@code pathpointLifetimeTicks}；该群任意成员重新索敌到同一目标时立刻删除。
+ * 玩家目标还受距离分档：超过 70 格不再接受或保持，超过 35 格不启用拆／搭寻路。每 tick 清理越界玩家目标、
+ * 已死亡目标的路径点和到期路径点；到刷新周期才重建群、成员、检查共享目标的最后可见时间并做目标共享。</p>
  */
 public final class SenseManager {
 
@@ -52,9 +53,8 @@ public final class SenseManager {
     /** 目标共享期间抑制 {@link net.neoforged.neoforge.event.entity.living.LivingChangeTargetEvent} 的重入。 */
     static boolean propagating;
 
-    /** 调试粒子的大颗粒：dust 的存活时间与尺寸都随 scale 放大，scale 3.5 足够大、能挂好几秒。 */
-    private static final DustParticleOptions ACTIVE_PARTICLE = new DustParticleOptions(0xFF2A00, 3.5F);
-    private static final DustParticleOptions INACTIVE_PARTICLE = new DustParticleOptions(0x5B7CFF, 3.0F);
+    /** 路径点调试粒子：只有一种颜色，不再区分活跃／不活跃。 */
+    private static final DustParticleOptions PATH_POINT_PARTICLE = new DustParticleOptions(0x5B7CFF, 3.0F);
 
     /** 调试粒子开关覆盖：null = 跟随配置，true/false = 命令强制。 */
     private static volatile Boolean debugParticlesOverride;
@@ -68,6 +68,9 @@ public final class SenseManager {
 
     /** 僵尸 UUID -> 所属群，用于 Goal / 目标事件快速反查。 */
     private final Map<UUID, SenseGroup> memberGroups = new HashMap<>();
+
+    /** 没有正在运行的原版普通目标 Goal 帮忙计时时，记录目标从何时起看不见。 */
+    private final Map<UUID, TargetUnseenState> unseenTargets = new HashMap<>();
 
     private long lastRefreshTick = Long.MIN_VALUE;
 
@@ -120,6 +123,7 @@ public final class SenseManager {
             return;
         }
         long now = this.level.getGameTime();
+        this.clearDistantPlayerTargets();
         this.pruneDeadTargets();
         this.tickImpressions(now);
         if (debugParticlesEnabled() && now % 10L == 0L) {
@@ -136,12 +140,13 @@ public final class SenseManager {
     private void refresh(long now) {
         this.rebuildGroups();
         this.rebuildMembers();
+        this.updateTargetMemory(now);
         for (int i = 0; i < this.groups.size(); i++) {
             this.shareObservedTargets(this.groups.get(i));
         }
     }
 
-    /** 目标死亡 / 移除：印象立刻消失。实体只是卸载（{@code getEntity} 为 null）则按“取不到实时位置”处理。 */
+    /** 目标死亡 / 移除：路径点立刻消失。实体只是卸载（{@code getEntity} 为 null）则保留到固定寿命到期。 */
     private void pruneDeadTargets() {
         if (this.groups.isEmpty()) {
             return;
@@ -162,14 +167,11 @@ public final class SenseManager {
         }
     }
 
-    /** 推进所有印象的生命周期：活跃跟踪按目标实时位置刷新，到期转不活跃，不活跃到期销毁。 */
+    /** 推进所有路径点：位置已冻结，只检查是否到期。 */
     private void tickImpressions(long now) {
         if (this.groups.isEmpty()) {
             return;
         }
-        int refreshTicks = SenseConfig.REFRESH_INTERVAL_TICKS.get();
-        int maxTrailRefreshes = SenseConfig.LOST_REFRESHES.get();
-        int inactiveLifetime = SenseConfig.INACTIVE_LIFETIME_TICKS.get();
         for (int i = 0; i < this.groups.size(); i++) {
             SenseGroup group = this.groups.get(i);
             if (group.impressions.isEmpty()) {
@@ -178,17 +180,88 @@ public final class SenseManager {
             Iterator<Impression> iterator = group.impressions.values().iterator();
             while (iterator.hasNext()) {
                 Impression impression = iterator.next();
-                boolean wasActive = impression.isActive();
-                if (impression.tick(this.livePosOf(impression.targetId), now, refreshTicks, maxTrailRefreshes, inactiveLifetime)) {
+                if (impression.isExpired(now)) {
                     if (SenseConfig.LOG_VERBOSE.get()) {
-                        ZombieSenseMod.LOGGER.info("[僵尸感知] 群 #{} 的不活跃印象到期销毁：{}", group.id, impression.targetId);
+                        ZombieSenseMod.LOGGER.info("[僵尸感知] 群 #{} 的路径点到期销毁：{}", group.id, impression.targetId);
                     }
                     iterator.remove();
-                } else if (wasActive && !impression.isActive() && SenseConfig.LOG_VERBOSE.get()) {
-                    ZombieSenseMod.LOGGER.info("[僵尸感知] 群 #{} 印象跟踪结束，转不活跃：{}", group.id, impression.targetId);
                 }
             }
         }
+    }
+
+    /** 超过 70 格的玩家目标不再保留；每 tick 检查，玩家走远后最多在当前 tick 就被清掉。 */
+    private void clearDistantPlayerTargets() {
+        for (int i = 0; i < this.groups.size(); i++) {
+            SenseGroup group = this.groups.get(i);
+            for (int j = 0; j < group.members.size(); j++) {
+                Zombie zombie = group.members.get(j);
+                LivingEntity target = zombie.getTargetUnchecked();
+                if (target instanceof Player player
+                        && target.isAlive()
+                        && !target.isRemoved()
+                        && !TargetPolicyRules.canUsePlayerSqr(zombie.distanceToSqr(player))) {
+                    this.unseenTargets.remove(zombie.getUUID());
+                    zombie.setTarget(null);
+                }
+            }
+        }
+    }
+
+    /**
+     * mod 直接共享目标时，接收者的 TargetGoal 可能从未运行，原版 unseenTicks 不会倒计时。
+     * 这里每刷新周期看一次视线，连续 200 tick 看不见就清空目标；受击反击的 300 tick 交给原版 Goal 自己管。
+     * 玩家目标另受 70 格上限约束。
+     */
+    private void updateTargetMemory(long now) {
+        Set<UUID> currentMembers = new HashSet<>(this.memberGroups.keySet());
+        this.unseenTargets.keySet().removeIf(id -> !currentMembers.contains(id));
+        for (int i = 0; i < this.groups.size(); i++) {
+            SenseGroup group = this.groups.get(i);
+            for (int j = 0; j < group.members.size(); j++) {
+                Zombie zombie = group.members.get(j);
+                UUID zombieId = zombie.getUUID();
+                LivingEntity target = zombie.getTargetUnchecked();
+                if (target == null
+                        || zombie.getTarget() == null
+                        || !target.isAlive()
+                        || target.isRemoved()
+                        || this.hasRunningHurtByGoal(zombie)) {
+                    this.unseenTargets.remove(zombieId);
+                    continue;
+                }
+                if (target instanceof Player player
+                        && !TargetPolicyRules.canUsePlayerSqr(zombie.distanceToSqr(player))) {
+                    this.unseenTargets.remove(zombieId);
+                    zombie.setTarget(null);
+                    continue;
+                }
+                if (zombie.getSensing().hasLineOfSight(target)) {
+                    this.unseenTargets.remove(zombieId);
+                    continue;
+                }
+                TargetUnseenState unseen = this.unseenTargets.get(zombieId);
+                if (unseen == null || !unseen.targetId.equals(target.getUUID())) {
+                    this.unseenTargets.put(zombieId, new TargetUnseenState(target.getUUID(), now));
+                } else if (now - unseen.sinceTick >= TargetPolicyRules.ORDINARY_UNSEEN_MEMORY_TICKS) {
+                    this.unseenTargets.remove(zombieId);
+                    zombie.setTarget(null);
+                    if (SenseConfig.LOG_VERBOSE.get()) {
+                        ZombieSenseMod.LOGGER.info("[僵尸感知] 僵尸连续看不见目标约 10 秒，清空目标：{}",
+                                zombie.getUUID());
+                    }
+                }
+            }
+        }
+    }
+
+    private boolean hasRunningHurtByGoal(Zombie zombie) {
+        for (WrappedGoal wrapped : zombie.targetSelector.getAvailableGoals()) {
+            if (wrapped.isRunning() && wrapped.getGoal() instanceof HurtByTargetGoal) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // ------------------------------------------------------------------
@@ -253,8 +326,8 @@ public final class SenseManager {
     }
 
     /**
-     * 群分裂后，印象点按自身位置归入覆盖那块区块的新群，而不是一律留在合并时挑出来的幸存群里。
-     * 位置不在任何群里（所在区块不再强加载）的印象留在原群，等区块重新加载或到期销毁。
+     * 群分裂后，路径点按自身位置归入覆盖那块区块的新群，而不是一律留在合并时挑出来的幸存群里。
+     * 位置不在任何群里（所在区块不再强加载）的路径点留在原群，等区块重新加载或到期销毁。
      */
     private void rehomeImpressions(List<SenseGroup> groups, Map<Long, SenseGroup> chunkGroups) {
         List<Impression> orphaned = new ArrayList<>();
@@ -405,7 +478,7 @@ public final class SenseManager {
         this.shareTargets(group, observed);
     }
 
-    /** 印象点满了：优先丢最旧的不活跃印象；全在活跃跟踪就返回 false（这次忽略新的脱离索敌事件）。 */
+    /** 路径点满了：丢掉最早到期的一枚。 */
     private boolean makeRoom(SenseGroup group) {
         int max = SenseConfig.MAX_IMPRESSIONS_PER_GROUP.get();
         if (group.impressions.size() < max) {
@@ -415,8 +488,8 @@ public final class SenseManager {
         long oldestTick = Long.MAX_VALUE;
         for (Map.Entry<UUID, Impression> entry : group.impressions.entrySet()) {
             Impression impression = entry.getValue();
-            if (!impression.isActive() && (oldest == null || impression.inactiveSinceTick < oldestTick)) {
-                oldestTick = impression.inactiveSinceTick;
+            if (oldest == null || impression.expiresAtTick < oldestTick) {
+                oldestTick = impression.expiresAtTick;
                 oldest = entry.getKey();
             }
         }
@@ -448,6 +521,9 @@ public final class SenseManager {
             LivingEntity best = null;
             double bestDistanceSqr = shareRangeSqr;
             for (LivingEntity candidate : observed.values()) {
+                if (!ZombieTargetPolicy.canTargetPlayer(zombie, candidate)) {
+                    continue;
+                }
                 double distanceSqr = zombie.distanceToSqr(candidate);
                 if (distanceSqr <= bestDistanceSqr) {
                     bestDistanceSqr = distanceSqr;
@@ -462,20 +538,24 @@ public final class SenseManager {
     }
 
     /**
-     * 一只僵尸自己索敌到目标：销毁这个目标已有的印象（v0.3.0：目标再次被直接索敌，路径点即作废），
-     * 再把目标共享给附近的同群僵尸。<b>不</b>产生印象——被直接索敌期间路径点没有意义。
+     * 一只僵尸自己索敌到目标：销毁本群该目标已有的路径点（目标再次被直接索敌，旧路径点即作废），
+     * 再把目标共享给附近、且不超过 70 格的同群僵尸。<b>不</b>产生路径点——被直接索敌期间路径点没有意义。
      * 由 {@link net.neoforged.neoforge.event.entity.living.LivingChangeTargetEvent} 调用。
      */
     public void onTargetAcquired(Zombie source, LivingEntity target) {
         if (target == null || target == source || !target.isAlive() || target.isRemoved()) {
             return;
         }
-        this.forgetImpression(target.getUUID(), "目标再次被直接索敌");
+        this.unseenTargets.remove(source.getUUID());
         SenseGroup group = this.memberGroups.get(source.getUUID());
         if (group == null) {
             // 群还没建立（刚加载/还没到第一次刷新）：交给下一个刷新周期处理。
             return;
         }
+        if (!ZombieTargetPolicy.canTargetPlayer(source, target)) {
+            return;
+        }
+        this.forgetImpression(group, target.getUUID(), "目标再次被直接索敌");
 
         double shareRange = SenseConfig.SHARE_RANGE.get();
         if (shareRange <= 0.0D) {
@@ -494,6 +574,9 @@ public final class SenseManager {
             if (member.distanceToSqr(target) > shareRangeSqr) {
                 continue;
             }
+            if (!ZombieTargetPolicy.canTargetPlayer(member, target)) {
+                continue;
+            }
             // 正在贴身打别的目标（4 格内）就不抢，避免把已经贴脸的近战拉走。
             if (current != null && current.isAlive() && member.distanceToSqr(current) <= 16.0D) {
                 continue;
@@ -502,27 +585,25 @@ public final class SenseManager {
         }
     }
 
-    /**
-     * 销毁本维度所有群里某个目标的印象，返回是否真的销毁了。
-     * 直接索敌与群内共享索敌都调用；共享时事件在遍历成员途中触发，这里只动印象表，不碰成员表。
-     */
-    public boolean forgetImpression(UUID targetId, String reason) {
-        boolean removed = false;
-        for (int i = 0; i < this.groups.size(); i++) {
-            SenseGroup group = this.groups.get(i);
-            if (group.impressions.remove(targetId) != null) {
-                removed = true;
-                if (SenseConfig.LOG_VERBOSE.get()) {
-                    ZombieSenseMod.LOGGER.info("[僵尸感知] 群 #{} 印象销毁（{}）：{}", group.id, reason, targetId);
-                }
-            }
+    /** 只删除触发这次索敌的僵尸所在群的路径点；别群仍然丢失目标时保留它们自己的记忆。 */
+    public boolean forgetImpression(Zombie owner, UUID targetId, String reason) {
+        SenseGroup group = this.memberGroups.get(owner.getUUID());
+        return group != null && this.forgetImpression(group, targetId, reason);
+    }
+
+    private boolean forgetImpression(SenseGroup group, UUID targetId, String reason) {
+        if (group.impressions.remove(targetId) == null) {
+            return false;
         }
-        return removed;
+        if (SenseConfig.LOG_VERBOSE.get()) {
+            ZombieSenseMod.LOGGER.info("[僵尸感知] 群 #{} 的路径点销毁（{}）：{}", group.id, reason, targetId);
+        }
+        return true;
     }
 
     /**
-     * 一只僵尸脱离索敌（目标被清空，但目标还活着）：在群里建 / 重置该目标的印象，
-     * 从这一刻开始一段“活跃跟踪”——每个刷新周期按目标实时位置刷新一次，用尽后转不活跃、60 秒后销毁。
+     * 一只僵尸脱离索敌（目标被清空，但目标还活着）。只有群内再没有任何成员以该目标为目标时，
+     * 才在当前位置创建一枚固定 50 秒的路径点；已有路径点不因其他成员随后丢失而续期。
      * 从目标 A 直接切换到目标 B 时，A 也按脱离索敌处理。
      * 由 {@link net.neoforged.neoforge.event.entity.living.LivingChangeTargetEvent} 调用。
      */
@@ -530,38 +611,48 @@ public final class SenseManager {
         if (target == source || !target.isAlive() || target.isRemoved()) {
             return;
         }
+        this.unseenTargets.remove(source.getUUID());
         SenseGroup group = this.memberGroups.get(source.getUUID());
         if (group == null) {
             return;
         }
-        long now = this.level.getGameTime();
-        Impression impression = group.impressions.get(target.getUUID());
-        if (impression == null) {
-            if (!this.makeRoom(group)) {
+        // 事件在赋值之前触发，source 的 getTargetUnchecked() 仍是旧目标；要排除它自己。
+        for (int i = 0; i < group.members.size(); i++) {
+            Zombie member = group.members.get(i);
+            if (member != source && member.getTargetUnchecked() == target) {
                 return;
             }
-            impression = new Impression(target.getUUID(), target.position(), now);
-            group.impressions.put(target.getUUID(), impression);
-            if (SenseConfig.LOG_VERBOSE.get()) {
-                ZombieSenseMod.LOGGER.info("[僵尸感知] 群 #{} 目标脱离索敌，新建印象：{} @ {}",
-                        group.id, target.getName().getString(), target.position());
-            }
-        } else {
-            if (SenseConfig.LOG_VERBOSE.get()) {
-                ZombieSenseMod.LOGGER.info("[僵尸感知] 群 #{} 目标再次脱离索敌，重新跟踪：{}", group.id, target.getUUID());
-            }
-            impression.beginTrail(target.position(), now);
         }
-    }
-
-    /** 目标实体当前坐标；实体已卸载 / 死亡 / 移除时返回 null。 */
-    @Nullable
-    private Vec3 livePosOf(UUID targetId) {
-        Entity live = this.level.getEntity(targetId);
-        if (live instanceof LivingEntity living && living.isAlive() && !living.isRemoved()) {
-            return living.position();
+        if (target instanceof Player player) {
+            boolean anyMemberCares = false;
+            for (int i = 0; i < group.members.size(); i++) {
+                if (TargetPolicyRules.canUsePlayerSqr(group.members.get(i).distanceToSqr(player))) {
+                    anyMemberCares = true;
+                    break;
+                }
+            }
+            if (!anyMemberCares) {
+                return;
+            }
         }
-        return null;
+        if (group.impressions.containsKey(target.getUUID())) {
+            return;
+        }
+        long now = this.level.getGameTime();
+        if (!this.makeRoom(group)) {
+            return;
+        }
+        Impression impression = new Impression(
+                target.getUUID(),
+                target instanceof Player,
+                target.position(),
+                now,
+                SenseConfig.PATH_POINT_LIFETIME_TICKS.get());
+        group.impressions.put(target.getUUID(), impression);
+        if (SenseConfig.LOG_VERBOSE.get()) {
+            ZombieSenseMod.LOGGER.info("[僵尸感知] 群 #{} 已无僵尸索敌该目标，新建路径点：{} @ {}，保留到 tick {}",
+                    group.id, target.getName().getString(), target.position(), impression.expiresAtTick);
+        }
     }
 
     private static void setTargetShared(Zombie zombie, LivingEntity target) {
@@ -589,7 +680,7 @@ public final class SenseManager {
         return new ArrayList<>(this.groups);
     }
 
-    /** 调试命令：清空本维度所有印象点，返回清掉的枚数。 */
+    /** 调试命令：清空本维度所有路径点，返回清掉的枚数。 */
     public int clearImpressions() {
         int count = 0;
         for (int i = 0; i < this.groups.size(); i++) {
@@ -604,24 +695,25 @@ public final class SenseManager {
         return this.level;
     }
 
-    /**
-     * 开发者调试粒子：大颗、存活数秒、原地不动，每 10 tick 补一次。
-     * 活跃 = 橙红大颗粒；不活跃 = 蓝色大颗粒。默认关闭，用 {@code /zombiesense particles} 开。
-     */
+    /** 开发者调试粒子：大颗、存活数秒、原地不动，每 10 tick 补一次。默认关闭，用 {@code /zombiesense particles} 开。 */
     private void emitDebugParticles() {
         for (int i = 0; i < this.groups.size(); i++) {
             SenseGroup group = this.groups.get(i);
             for (Impression impression : group.impressions.values()) {
-                if (impression.isActive()) {
-                    this.level.sendParticles(ACTIVE_PARTICLE,
-                            impression.pos.x, impression.pos.y + 1.0D, impression.pos.z,
-                            3, 0.35D, 0.5D, 0.35D, 0.0D);
-                } else {
-                    this.level.sendParticles(INACTIVE_PARTICLE,
-                            impression.pos.x, impression.pos.y + 1.0D, impression.pos.z,
-                            2, 0.35D, 0.5D, 0.35D, 0.0D);
-                }
+                this.level.sendParticles(PATH_POINT_PARTICLE,
+                        impression.pos.x, impression.pos.y + 1.0D, impression.pos.z,
+                        2, 0.35D, 0.5D, 0.35D, 0.0D);
             }
+        }
+    }
+
+    private static final class TargetUnseenState {
+        final UUID targetId;
+        final long sinceTick;
+
+        TargetUnseenState(UUID targetId, long sinceTick) {
+            this.targetId = targetId;
+            this.sinceTick = sinceTick;
         }
     }
 }

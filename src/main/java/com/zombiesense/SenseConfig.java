@@ -3,38 +3,35 @@ package com.zombiesense;
 import net.neoforged.neoforge.common.ModConfigSpec;
 
 /**
- * 全部可调参数。文件位置：{@code config/zombiesense-common.toml}
+ * 全部可调参数。文件位置：{@code config/zombiesense-local.toml}
  *
- * <p>默认值即需求里写死的数字：1 秒刷新、丢失后刷新 5 次、失活 1 分钟后销毁。</p>
+ * <p>v0.4.9 起路径点只在整群丢失目标后创建一次，位置固定，经过 {@code pathpointLifetimeTicks} 后销毁。</p>
  */
 public final class SenseConfig {
 
     private static final ModConfigSpec.Builder BUILDER = new ModConfigSpec.Builder();
 
     public static final ModConfigSpec.BooleanValue ENABLED = BUILDER
-            .comment("总开关。false 时本 mod 不接管僵尸：不建群、不建印象、不共享目标、不添加 Goal。")
+            .comment("总开关。false 时本 mod 不接管僵尸：不建群、不建路径点、不共享目标、不延长目标记忆、不添加 Goal。")
             .define("enabled", true);
 
     public static final ModConfigSpec.IntValue REFRESH_INTERVAL_TICKS = BUILDER
-            .comment("印象刷新周期（tick）。20 = 1 秒，与需求一致。")
+            .comment("群重建、周期性目标共享和共享目标视线检查的刷新周期（tick）。20 = 1 秒。",
+                    "v0.4.9 起路径点位置不再刷新。")
             .defineInRange("refreshIntervalTicks", 20, 2, 1200);
 
-    public static final ModConfigSpec.IntValue LOST_REFRESHES = BUILDER
-            .comment("目标脱离索敌后印象点进入“活跃跟踪”：每个刷新周期按目标的实时确切位置刷新一次（“预判”记忆），",
-                    "一共刷新这么多次之后转不活跃、位置冻结。需求为 5。0 = 脱离索敌后立刻不活跃。")
-            .defineInRange("lostRefreshes", 5, 0, 1200);
-
-    public static final ModConfigSpec.IntValue INACTIVE_LIFETIME_TICKS = BUILDER
-            .comment("不活跃的印象点存活多久后销毁（从转不活跃那一刻开始算）。1200 = 1 分钟，与需求一致。")
-            .defineInRange("inactiveLifetimeTicks", 1200, 20, 24000);
+    public static final ModConfigSpec.IntValue PATH_POINT_LIFETIME_TICKS = BUILDER
+            .comment("v0.4.9：群内已经没有任何僵尸索敌该目标后，路径点从创建起保留多少 tick；1000 = 50 秒。",
+                    "位置在创建时冻结，不随目标移动刷新；后续其他成员丢失目标也不会延长已有路径点。")
+            .defineInRange("pathpointLifetimeTicks", 1000, 20, 24000);
 
     public static final ModConfigSpec.IntValue MAX_IMPRESSIONS_PER_GROUP = BUILDER
-            .comment("每群最多同时保留多少枚印象点。超出时优先丢弃最旧的“不活跃”印象；全是活跃则忽略新发现的目标。")
+            .comment("每群最多同时保留多少枚路径点。超出时丢弃最早到期的一枚。")
             .defineInRange("maxImpressionsPerGroup", 64, 1, 256);
 
     public static final ModConfigSpec.DoubleValue SHARE_RANGE = BUILDER
             .comment("目标共享半径（格）。群内一只僵尸索敌到敌人后，这个半径内的同群僵尸会被直接设成同一个目标；",
-                    "半径外的同群僵尸没有目标，会朝印象点走，靠近后再被共享到。0 = 只建印象点、不共享目标。",
+                    "半径外的同群僵尸没有目标，会朝路径点走，靠近后再被共享到。0 = 只建路径点、不共享目标。",
                     "默认 35 格，与原版僵尸的 follow_range 对齐；旧配置文件里的值不会被自动改写。")
             .defineInRange("shareRange", 35.0D, 0.0D, 256.0D);
 
@@ -46,7 +43,7 @@ public final class SenseConfig {
 
     public static final ModConfigSpec.BooleanValue VANILLA_FIRST_PATHFINDING = BUILDER
             .comment("v0.4.5 寻路策略。true = 普通追击先完整走原版寻路，只有原版失败／不完整时才启动带拆、搭的局部兜底；",
-                    "false = 旧行为，breaker 在追目标／找印象点时每次寻路都直接带拆、搭规则。",
+                    "false = 旧行为，breaker 在追目标／找路径点时每次寻路都直接带拆、搭规则。",
                     "旧行为仅用于对照与回滚；注意旧行为下 sharedPathLength 可能覆盖原版预算。")
             .define("vanillaFirstPathfinding", true);
 
@@ -72,33 +69,33 @@ public final class SenseConfig {
             .defineInRange("heavyPathMinStartIntervalTicks", 2, 1, 1200);
 
     public static final ModConfigSpec.BooleanValue SEEK_IMPRESSIONS = BUILDER
-            .comment("没有自身目标的僵尸，是否朝最近的印象点（活跃或不活跃都算）移动。")
+            .comment("没有自身目标的僵尸，是否朝最近的、仍允许前往的路径点移动。")
             .define("seekImpressions", true);
 
     public static final ModConfigSpec.DoubleValue SEEK_SPEED = BUILDER
-            .comment("朝印象点移动时的速度倍率（原版僵尸约 1.0）。")
+            .comment("朝路径点移动时的速度倍率（原版僵尸约 1.0）。")
             .defineInRange("seekSpeed", 1.0D, 0.5D, 2.0D);
 
     public static final ModConfigSpec.IntValue SEEK_PATH_LENGTH = BUILDER
-            .comment("朝印象点寻路时原版 A* 的搜索半径（格）。原版寻路对够不到的目标会返回一条“走到最近可达点”的",
-                    "部分路径，所以僵尸会一段一段接近印象点；这个值越大单段走得越远、寻路越贵。")
+            .comment("朝路径点寻路时原版 A* 的搜索半径（格）。原版寻路对够不到的目标会返回一条“走到最近可达点”的",
+                    "部分路径，所以僵尸会一段一段接近路径点；这个值越大单段走得越远、寻路越贵。")
             .defineInRange("seekPathLength", 35, 8, 256);
 
     public static final ModConfigSpec.IntValue SEEK_REPATH_TICKS = BUILDER
-            .comment("朝印象点移动时两段路之间的间隔（tick）。")
+            .comment("朝路径点移动时两段路之间的间隔（tick）。")
             .defineInRange("seekRepathTicks", 10, 2, 200);
 
     public static final ModConfigSpec.DoubleValue SEEK_ARRIVE_RADIUS = BUILDER
-            .comment("离印象点多近算“到达”（格）。到达后不再原地顶着印象点，交给原版游荡/攻击行为。")
+            .comment("离路径点多近算“到达”（格）。到达后不再原地顶着路径点，交给原版游荡/攻击行为。")
             .defineInRange("seekArriveRadius", 2.5D, 0.5D, 8.0D);
 
     public static final ModConfigSpec.BooleanValue DEBUG_PARTICLES = BUILDER
-            .comment("在印象点位置显示大颗、存活数秒的调试粒子（活跃 = 橙红 dust，不活跃 = 蓝色 dust）。",
+            .comment("在路径点位置显示大颗、存活数秒的蓝色调试粒子。",
                     "默认关闭；局内可用 /zombiesense particles 临时开关，不必改配置。")
             .define("debugParticles", false);
 
     public static final ModConfigSpec.BooleanValue LOG_VERBOSE = BUILDER
-            .comment("输出群 / 印象点创建、丢失、销毁的详细日志。")
+            .comment("输出群 / 路径点创建、丢失、销毁的详细日志。")
             .define("logVerbose", false);
 
     public static final ModConfigSpec.BooleanValue BREAK_BLOCKS = BUILDER
@@ -108,8 +105,9 @@ public final class SenseConfig {
 
     public static final ModConfigSpec.BooleanValue FORCE_ALL_BREAKERS = BUILDER
             .comment("难度开关：true = 所有新刷新的僵尸（自然生成、刷怪蛋、/summon、增援、spawnpack；不含区块加载进来的）",
-                    "都带 canBreakDoors，也就是全部成为“会拆僵尸”（会拆、必然能捡、拾取范围和玩家一样大）。",
-                    "局内 /zombiesense breakers [true|false] 会同时改写并保存这一项，重启后保持；直接改这个文件也生效。",
+                    "都带 canBreakDoors，也就是全部成为“会拆僵尸”，并让披甲判定默认通过、必然能捡且拾取范围和玩家一样大。",
+                    "v0.4.9 起局内命令改名为 /zombiesense insane [true|false]，会同时改写并保存这一项，重启后保持；",
+                    "配置键仍叫 forceAllBreakers 以兼容旧配置。直接改这个文件也生效。",
                     "只影响设置之后新刷新的僵尸，已经存在的僵尸不会变。默认 false。")
             .define("forceAllBreakers", false);
 
@@ -141,7 +139,7 @@ public final class SenseConfig {
             .defineInRange("breakPathCostPerHardness", 2.0D, 0.0D, 64.0D);
 
     public static final ModConfigSpec.BooleanValue BREAK_LIGHT_SOURCES = BUILDER
-            .comment("没事可做的僵尸（没有目标、也没有印象点可去）是否主动去拆附近的“光源”，让刷怪更多。",
+            .comment("没事可做的僵尸（没有目标、也没有路径点可去）是否主动去拆附近的“光源”，让刷怪更多。",
                     "光源由方块标签 zombiesense:light_sources 决定（默认火把），只有“会拆”僵尸会做。",
                     "拆除仍尊重 mobGriefing 与保护类 mod。局内可用 /zombiesense lights 临时开关。")
             .define("breakLightSources", true);
@@ -164,7 +162,7 @@ public final class SenseConfig {
             .define("stackPickup", true);
 
     public static final ModConfigSpec.BooleanValue BUILD_PATH = BUILDER
-            .comment("会拆僵尸在追逐目标或走向印象点时，能否用主手里的方块搭路：横向搭桥（含跨水 / 岩浆）、45° 斜坡、",
+            .comment("会拆僵尸在追逐目标或走向路径点时，能否用主手里的方块搭路：横向搭桥（含跨水 / 岩浆）、45° 斜坡、",
                     "原地垂直向上搭柱。每搭一格消耗主手 1 个方块；没路可走或绕路更便宜时才搭。",
                     "放置尊重 mobGriefing 与保护类 mod。局内可用 /zombiesense build 临时开关。")
             .define("buildPath", true);

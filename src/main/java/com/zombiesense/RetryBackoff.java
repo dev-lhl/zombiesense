@@ -3,7 +3,7 @@ package com.zombiesense;
 /**
  * 寻路失败后的重试间隔。纯计算，不读取游戏状态，便于单独验证。
  *
- * <p>重型兜底失败后使用固定冷却；印象点寻路连续无进展时仍按指数拉长间隔并封顶。再叠加按实体固定的抖动，
+ * <p>重型兜底失败后使用固定冷却；路径点寻路连续无进展时仍按指数拉长间隔并封顶。再叠加按实体固定的抖动，
  * 避免一群僵尸在同一 tick 一起重试。</p>
  */
 final class RetryBackoff {
@@ -28,7 +28,7 @@ final class RetryBackoff {
         return HEAVY_SUCCESS_BASE_TICKS;
     }
 
-    /** 朝印象点连续无进展三次后开始退避：100、200、400、800、1200… tick。 */
+    /** 朝路径点连续无进展三次后开始退避：100、200、400、800、1200… tick。 */
     static long seekFailureDelay(int failures) {
         if (failures < 3) {
             return 0L;

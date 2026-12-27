@@ -25,7 +25,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * 让“会拆僵尸”在追逐目标 / 走向印象点时按 {@link BreakPathfinding} 的规则寻路。五个注入点：
+ * 让“会拆僵尸”在追逐目标 / 走向路径点且玩家不超过 35 格时按 {@link BreakPathfinding} 的规则寻路。五个注入点：
  * <ol>
  *     <li>{@code getPathType(PathfindingContext, int, int, int)}：逐格类型判定入口，可拆方块改判为可走；</li>
  *     <li>{@code getPathTypeOfMob}：别让原版的 {@code OPEN} 压缩把“头顶压着可拆方块”误判成可以直接掉下去；</li>

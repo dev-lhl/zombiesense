@@ -16,21 +16,21 @@ import net.minecraft.world.level.block.state.BlockState;
  *
  * <p>本 mod 把这类僵尸的能力从“木门”推广到<b>硬度在 {@code [0, breakableMaxHardness]} 闭区间的实心方块</b>：</p>
  * <ul>
- *     <li><b>寻路</b>（v0.3.0 起只在<b>追逐目标或走向印象点</b>时启用）：这些方块在 A* 里视为可走并按硬度加破坏代价，
+ *     <li><b>寻路</b>（v0.3.0 起只在<b>追逐目标或走向路径点</b>，且玩家不超过 35 格时启用）：这些方块在 A* 里视为可走并按硬度加破坏代价，
  *         细节见 {@link BreakPathfinding}；</li>
  *     <li><b>拆除</b>：走到跟前后由 {@link BreakBlocksGoal} 拆掉，耗时 = 硬度 × {@code breakTicksPerHardness}；</li>
  *     <li>木门仍交给原版拆门逻辑处理寻路，拆除则由 {@link BreakBlocksGoal} 兜底（非困难难度原版拆不了）。</li>
  * </ul>
  *
  * <p>“会拆”与否只看 {@link Zombie#canBreakDoors()}；配置 {@code forceAllBreakers}（局内用
- * {@code /zombiesense breakers} 改写并保存，v0.4.2 起持久化）打开后，新刷新的僵尸全部带上这个属性。</p>
+ * {@code /zombiesense insane} 改写并保存，v0.4.2 起持久化）打开后，新刷新的僵尸全部带上这个属性。</p>
  *
- * <p>本类还登记“此刻是否正在走向印象点”（{@link #setSeeking}）：寻路 Mixin 只能看到 Mob，用这张弱引用表区分
- * “朝印象点走”和“原版随机游荡”——两者都没有目标，但只有前者允许拆墙。</p>
+ * <p>本类还登记“此刻是否正在走向路径点”（{@link #setSeeking}）：寻路 Mixin 只能看到 Mob，用这张弱引用表区分
+ * “朝路径点走”和“原版随机游荡”——两者都没有目标，但只有前者允许拆墙。</p>
  */
 public final class BreakerZombies {
 
-    /** 正在走向印象点的僵尸（弱引用，僵尸卸载后自动清理）。只在服务端主线程读写。 */
+    /** 正在走向路径点的僵尸（弱引用，僵尸卸载后自动清理）。只在服务端主线程读写。 */
     private static final Set<Zombie> SEEKING = Collections.newSetFromMap(new WeakHashMap<>());
 
     /** 破坏光源开关覆盖：null = 跟随配置，true/false = 命令强制。 */
@@ -98,14 +98,14 @@ public final class BreakerZombies {
      * （测试存档里刷怪蛋生成的僵尸就是 0），没开拾取的僵尸脚边有方块也永远不会捡。另外原版 Mob 的拾取范围
      * 是碰撞箱外扩 (1, 0, 1)，比玩家（外扩 1.0 / 0.5 / 1.0）少半格高，也小于拆方块的 1.5 格。
      * 这里统一用“是不是会拆僵尸”判断：{@link ZombieSenseEvents#onEntityJoinLevel} 给它开拾取，
-     * {@code MobMixin} 把它的拾取范围换成玩家的范围。{@code /zombiesense breakers true} 之后新刷新的僵尸
+     * {@code MobMixin} 把它的拾取范围换成玩家的范围。{@code /zombiesense insane true} 之后新刷新的僵尸
      * 全部是会拆僵尸，所以全部必然捡、范围同玩家。</p>
      */
     public static boolean hasPlayerSizedPickup(Mob mob) {
         return mob instanceof Zombie zombie && HordeZombies.isHordeZombie(zombie) && isBreaker(zombie);
     }
 
-    /** 标记 / 取消“正在走向印象点”。由 {@link SeekImpressionGoal} 在 start / stop 时调用。 */
+    /** 标记 / 取消“正在走向路径点”。由 {@link SeekImpressionGoal} 在 start / stop 时调用。 */
     public static void setSeeking(Zombie zombie, boolean seeking) {
         if (seeking) {
             SEEKING.add(zombie);
@@ -119,11 +119,14 @@ public final class BreakerZombies {
     }
 
     /**
-     * 含破坏的寻路现在是否生效：会拆僵尸 + （正在追逐目标 或 正在走向印象点）。
-     * 原版游荡、穿村等无目的寻路一律按原版规则走，不会凭空拆墙。
+     * 含破坏的寻路现在是否生效：会拆僵尸 + （正在追逐目标 或 正在走向路径点）+ 玩家距离不超过 35 格。
+     * 原版游荡、穿村等无目的寻路一律按原版规则走，不会凭空拆墙；超过 35 格的玩家目标只允许原版寻路。
      */
     public static boolean isBreakPathfinding(Mob mob) {
-        return SenseConfig.ENABLED.get() && isBreaker(mob) && (mob.getTarget() != null || isSeeking(mob));
+        return SenseConfig.ENABLED.get()
+                && isBreaker(mob)
+                && (mob.getTarget() != null || isSeeking(mob))
+                && ZombieTargetPolicy.allowsHeavyPathfinding(mob);
     }
 
     /**

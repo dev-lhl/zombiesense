@@ -5,6 +5,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.goal.WrappedGoal;
 import net.minecraft.world.entity.monster.zombie.Zombie;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
@@ -28,7 +29,7 @@ public final class ZombieSenseEvents {
      * 僵尸出现（刷出 / 区块加载 / 跨维度 / 转化）→ 补 {@link SeekImpressionGoal}、{@link BuildPathGoal}、{@link BreakBlocksGoal}
      * 与 {@link BreakLightSourceGoal}，
      * 旧策略下按 {@code sharedPathLength} 调大原版寻路长度；v0.4.5 默认的原版优先策略不再覆盖它。
-     * 若“新刷僵尸全会拆”开着，新刷新（非区块加载）的僵尸一律带上拆门属性。
+     * 若 insane 开关开着，新刷新（非区块加载）的僵尸一律带上拆门属性。
      * v0.4.3 的“必定披甲”不在这里补：它在原版披甲判定处直接把门槛设为通过（见 {@code MobArmorMixin}），
      * 只有原本就会走到那一步骰甲的生成流程才会生效。
      */
@@ -55,7 +56,7 @@ public final class ZombieSenseEvents {
         }
         // v0.4.1：会拆僵尸必然能捡东西。原版 Zombie#finalizeSpawn 只按 0.55 × 难度系数 的概率给
         // CanPickUpLoot（测试存档里刷怪蛋生成的僵尸就是 0），没开拾取的僵尸脚边有方块也永远不会捡。
-        // 放在 forceAllSpawns 之后：/zombiesense breakers true 后新刷新的僵尸先变成会拆僵尸，这里随即开拾取。
+        // 放在 forceAllSpawns 之后：/zombiesense insane true 后新刷新的僵尸先变成会拆僵尸，这里随即开拾取。
         if (BreakerZombies.hasPlayerSizedPickup(zombie)) {
             zombie.setCanPickUpLoot(true);
         }
@@ -73,13 +74,13 @@ public final class ZombieSenseEvents {
     /**
      * 僵尸的目标变化：
      * <ul>
-     *     <li>索敌到目标 → 销毁该目标已有的印象（v0.3.0），再把目标共享给附近的同群僵尸，<b>不</b>建印象；</li>
-     *     <li>直接换目标（A → B）→ B 的印象销毁，A 按脱离索敌处理建印象；</li>
-     *     <li>脱离索敌（目标被清空、目标还活着）→ 建印象并开始活跃跟踪。</li>
+     *     <li>索敌到目标 → 删除本群该目标的路径点，再把目标共享给附近的同群僵尸；</li>
+     *     <li>直接换目标（A → B）→ B 的路径点删除，A 按脱离索敌处理；</li>
+     *     <li>脱离索敌（目标被清空、目标还活着）→ 整群都已无人索敌该目标时创建 50 秒静态路径点。</li>
      * </ul>
      * <p>事件在赋值之前触发，所以此时 {@code getTargetUnchecked()} 仍是旧目标。
      * 共享目标时我们也会调用 {@code setTarget}，它同步再触发本事件；用 {@link SenseManager#propagating} 防止递归——
-     * 传播中的事件只做“销毁该目标的印象”，不再共享、不建印象。</p>
+     * 传播中的事件只做“删除本群该目标的路径点”，不再共享、不建路径点。</p>
      */
     @SubscribeEvent
     public void onLivingChangeTarget(LivingChangeTargetEvent event) {
@@ -92,14 +93,19 @@ public final class ZombieSenseEvents {
         if (!(zombie.level() instanceof ServerLevel level)) {
             return;
         }
+        LivingEntity newTarget = event.getNewAboutToBeSetTarget();
+        if (newTarget instanceof Player player
+                && !TargetPolicyRules.canUsePlayerSqr(zombie.distanceToSqr(player))) {
+            event.setCanceled(true);
+            return;
+        }
         SenseManager manager = SenseManager.peek(level);
         if (manager == null) {
             return;
         }
-        LivingEntity newTarget = event.getNewAboutToBeSetTarget();
         if (newTarget != null) {
             if (SenseManager.propagating) {
-                manager.forgetImpression(newTarget.getUUID(), "目标被群内共享索敌");
+                manager.forgetImpression(zombie, newTarget.getUUID(), "目标被群内共享索敌");
                 return;
             }
             LivingEntity previous = zombie.getTargetUnchecked();

@@ -21,7 +21,7 @@ import net.neoforged.neoforge.common.CommonHooks;
 /**
  * 没事可做的僵尸去拆附近的“光源”（默认火把）：把照明拆掉，让刷怪更多。
  *
- * <p>优先级 6：低于追击（3）和走向印象点（5），高于游荡（7）——所以只有既没目标、又没有印象点可去的僵尸才会做，
+ * <p>优先级 6：低于追击（3）和走向路径点（5），高于游荡（7）——所以只有既没目标、又没有路径点可去的僵尸才会做，
  * 一旦有更高优先级的事它就放下火把。</p>
  *
  * <p>做法：每 {@code lightSourceScanIntervalTicks} 在身边 {@code lightSourceScanRadius} 格内（上下各 2～3 格）

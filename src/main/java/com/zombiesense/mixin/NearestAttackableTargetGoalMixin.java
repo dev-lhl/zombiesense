@@ -20,7 +20,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  * <p>26.2 的 {@code NearestAttackableTargetGoal}（僵尸的玩家 / 村民 / 铁傀儡 / 海龟索敌都在用它）在
  * {@code findTarget} 里通过 {@link TargetingConditions#test} 判定候选：{@code checkLineOfSight} 默认为 true，
  * 目标被木板完全围住、僵尸眼睛与目标眼睛之间被挡住时，没有一只僵尸能拿到这个目标。而本 mod 的含破坏寻路和
- * {@code BreakBlocksGoal} 都只在“有目标或正在走向印象点”时启用，没有目标就什么都不会拆，也谈不上留下印象点
+ * {@code BreakBlocksGoal} 都只在“有目标或正在走向路径点”时启用，没有目标就什么都不会拆，也谈不上留下路径点
  * （只有在已经索敌又丢失后才会产生）。</p>
  *
  * <p>修复方式：会拆僵尸索敌时不再要求原版那条裸视线，但也不是无条件透视——把原版条件是

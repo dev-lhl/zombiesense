@@ -20,8 +20,8 @@ import net.minecraft.world.entity.monster.zombie.Zombie;
 import net.minecraft.world.phys.Vec3;
 
 /**
- * {@code /zombiesense} 调试命令：查看群与印象点、开关粒子、开关“新刷僵尸全会拆”、开关“拆光源”、开关“拆除掉落”、
- * 开关“用主手方块搭路”、生成一小群僵尸、清空印象。
+ * {@code /zombiesense} 调试命令：查看群与路径点、开关粒子、开关 insane 模式、开关“拆光源”、开关“拆除掉落”、
+ * 开关“用主手方块搭路”、生成一小群僵尸、清空路径点。
  *
  * <p>全部输出都是服务端计算、发给命令执行者；不影响游戏规则。</p>
  */
@@ -40,10 +40,10 @@ public final class SenseCommands {
                         .executes(SenseCommands::toggleParticles)
                         .then(Commands.argument("enabled", BoolArgumentType.bool())
                                 .executes(SenseCommands::particles)))
-                .then(Commands.literal("breakers")
-                        .executes(SenseCommands::toggleBreakers)
+                .then(Commands.literal("insane")
+                        .executes(SenseCommands::toggleInsane)
                         .then(Commands.argument("enabled", BoolArgumentType.bool())
-                                .executes(SenseCommands::breakers)))
+                                .executes(SenseCommands::insane)))
                 .then(Commands.literal("lights")
                         .executes(SenseCommands::toggleLights)
                         .then(Commands.argument("enabled", BoolArgumentType.bool())
@@ -82,13 +82,13 @@ public final class SenseCommands {
         final int memberCount = members;
         final int impressionCount = impressions;
         context.getSource().sendSuccess(() -> Component.literal(String.format(
-                        "僵尸感知：%d 个群，%d 只僵尸，%d 枚印象点", groupCount, memberCount, impressionCount))
+                        "僵尸感知：%d 个群，%d 只僵尸，%d 个路径点", groupCount, memberCount, impressionCount))
                 .withStyle(ChatFormatting.GOLD), false);
-        final boolean forceBreakers = BreakerZombies.forceAllSpawns();
+        final boolean insane = BreakerZombies.forceAllSpawns();
         context.getSource().sendSuccess(() -> Component.literal(
-                "  新刷新的僵尸全部会拆：" + (forceBreakers ? "开启" : "关闭")
-                        + "；必定披甲：" + (forceBreakers ? "开启" : "关闭")
-                        + "（/zombiesense breakers 切换，写入配置、重启后保持）")
+                "  insane：" + (insane ? "开启" : "关闭")
+                        + "（新刷新的僵尸全部会拆、必定披甲、必然拾取；/zombiesense insane 切换，"
+                        + "写入配置 forceAllBreakers、重启后保持）")
                 .withStyle(ChatFormatting.GRAY), false);
         final boolean lights = BreakerZombies.lightBreakingEnabled();
         context.getSource().sendSuccess(() -> Component.literal(
@@ -111,6 +111,9 @@ public final class SenseCommands {
                 SenseConfig.HEAVY_PATH_MAX_VISITED_NODES.get(),
                 SenseConfig.HEAVY_PATH_MAX_LENGTH.get());
         context.getSource().sendSuccess(() -> Component.literal(pathLine).withStyle(ChatFormatting.GRAY), false);
+        context.getSource().sendSuccess(() -> Component.literal(
+                        "  玩家距离：≤35 格允许重型拆／搭寻路；>35 格仅原版寻路；>70 格忽略玩家、不接受共享目标")
+                .withStyle(ChatFormatting.GRAY), false);
         for (int i = 0; i < groups.size(); i++) {
             SenseGroup group = groups.get(i);
             Vec3 center = centerOf(group);
@@ -120,7 +123,7 @@ public final class SenseCommands {
             final int count = group.impressions.size();
             final String centerPos = center == null ? "-" : String.format("%.0f, %.0f, %.0f", center.x, center.y, center.z);
             context.getSource().sendSuccess(() -> Component.literal(String.format(
-                            "  群 #%d：%d 个强加载区块 / %d 只 / %d 印象 @ %s", id, chunks, size, count, centerPos))
+                            "  群 #%d：%d 个强加载区块 / %d 只 / %d 路径点 @ %s", id, chunks, size, count, centerPos))
                     .withStyle(ChatFormatting.YELLOW), false);
         }
         return groupCount;
@@ -134,7 +137,6 @@ public final class SenseCommands {
             return 0;
         }
         long now = level.getGameTime();
-        int inactiveLifetime = SenseConfig.INACTIVE_LIFETIME_TICKS.get();
         int total = 0;
         List<SenseGroup> groups = manager.snapshot();
         for (int i = 0; i < groups.size(); i++) {
@@ -149,25 +151,17 @@ public final class SenseCommands {
                 total++;
                 Entity entity = level.getEntity(impression.targetId);
                 String name = entity != null ? entity.getName().getString() : impression.targetId.toString().substring(0, 8);
-                String state = impression.isActive() ? "活跃跟踪" : "不活跃";
-                String timing;
-                if (impression.isActive()) {
-                    timing = String.format("脱离索敌已 %d 秒 / 实时跟踪 %d/%d 次，跟完转不活跃",
-                            (now - impression.lostTick) / 20L,
-                            impression.trailRefreshes, SenseConfig.LOST_REFRESHES.get());
-                } else {
-                    long inactiveTicks = Math.max(0L, now - impression.inactiveSinceTick);
-                    long remainingTicks = Math.max(0L, inactiveLifetime - inactiveTicks);
-                    timing = String.format("不活跃已 %d 秒 / 剩余 %d 秒", inactiveTicks / 20L, remainingTicks / 20L);
-                }
+                long ageTicks = Math.max(0L, now - impression.createdTick);
+                long remainingTicks = Math.max(0L, impression.expiresAtTick - now);
                 final String line = String.format(
-                        "  %s @ %.1f, %.1f, %.1f  [%s] %s",
-                        name, impression.pos.x, impression.pos.y, impression.pos.z, state, timing);
+                        "  %s @ %.1f, %.1f, %.1f  [静态路径点] 已保留 %d 秒 / 剩余 %d 秒（%d tick）",
+                        name, impression.pos.x, impression.pos.y, impression.pos.z,
+                        ageTicks / 20L, remainingTicks / 20L, remainingTicks);
                 context.getSource().sendSuccess(() -> Component.literal(line).withStyle(ChatFormatting.GRAY), false);
             }
         }
         final int result = total;
-        context.getSource().sendSuccess(() -> Component.literal("共 " + result + " 枚印象点").withStyle(ChatFormatting.GOLD), false);
+        context.getSource().sendSuccess(() -> Component.literal("共 " + result + " 个路径点").withStyle(ChatFormatting.GOLD), false);
         return result;
     }
 
@@ -175,8 +169,8 @@ public final class SenseCommands {
         boolean enabled = !SenseManager.debugParticlesEnabled();
         SenseManager.setDebugParticles(enabled);
         context.getSource().sendSuccess(() -> Component.literal(
-                "僵尸感知：印象点粒子已" + (enabled ? "开启" : "关闭")
-                        + "（大颗 dust，活跃=橙红，不活跃=蓝；存活数秒，每 10 tick 补一次）。"), true);
+                "僵尸感知：路径点粒子已" + (enabled ? "开启" : "关闭")
+                        + "（大颗蓝色 dust；存活数秒，每 10 tick 补一次）。"), true);
         return enabled ? 1 : 0;
     }
 
@@ -184,8 +178,8 @@ public final class SenseCommands {
         boolean enabled = BoolArgumentType.getBool(context, "enabled");
         SenseManager.setDebugParticles(enabled);
         context.getSource().sendSuccess(() -> Component.literal(
-                "僵尸感知：印象点粒子已" + (enabled ? "开启" : "关闭")
-                        + "（大颗 dust，活跃=橙红，不活跃=蓝；存活数秒，每 10 tick 补一次）。"), true);
+                "僵尸感知：路径点粒子已" + (enabled ? "开启" : "关闭")
+                        + "（大颗蓝色 dust；存活数秒，每 10 tick 补一次）。"), true);
         return enabled ? 1 : 0;
     }
 
@@ -197,26 +191,27 @@ public final class SenseCommands {
             return 0;
         }
         int cleared = manager.clearImpressions();
-        context.getSource().sendSuccess(() -> Component.literal("僵尸感知：已清空 " + cleared + " 枚印象点。"), true);
+        context.getSource().sendSuccess(() -> Component.literal("僵尸感知：已清空 " + cleared + " 个路径点。"), true);
         return cleared;
     }
 
-    /** 开关“新刷新的僵尸全部是会拆僵尸”（难度开关，v0.4.2 起写入配置 forceAllBreakers，重启后保持）。 */
-    private static int toggleBreakers(CommandContext<CommandSourceStack> context) {
-        return setBreakers(context, !BreakerZombies.forceAllSpawns());
+    /** 开关 insane 模式（内部仍沿用配置键 forceAllBreakers，重启后保持）。 */
+    private static int toggleInsane(CommandContext<CommandSourceStack> context) {
+        return setInsane(context, !BreakerZombies.forceAllSpawns());
     }
 
-    private static int breakers(CommandContext<CommandSourceStack> context) {
-        return setBreakers(context, BoolArgumentType.getBool(context, "enabled"));
+    private static int insane(CommandContext<CommandSourceStack> context) {
+        return setInsane(context, BoolArgumentType.getBool(context, "enabled"));
     }
 
-    private static int setBreakers(CommandContext<CommandSourceStack> context, boolean enabled) {
+    private static int setInsane(CommandContext<CommandSourceStack> context, boolean enabled) {
         boolean saved = BreakerZombies.setForceAllSpawns(enabled);
-        final String message = "僵尸感知：新刷新的僵尸全部会拆已" + (enabled ? "开启" : "关闭")
+        final String message = "僵尸感知：insane 模式已" + (enabled ? "开启" : "关闭")
                 + (enabled
                         ? "。之后刷出的僵尸（不含区块加载的）都带拆门属性：硬度 ≤ "
                                 + SenseConfig.BREAKABLE_MAX_HARDNESS.get() + " 的实心方块视为可寻路、可拆除；"
-                                + "原版“是否披甲”的判定默认通过（必定披甲，v0.4.3，材质 / 件数 / 附魔仍按原版随机）。"
+                                + "原版“是否披甲”的判定默认通过（必定披甲，材质 / 件数 / 附魔仍按原版随机）；"
+                                + "必然能拾取且拾取范围同玩家。已存在的僵尸不会因此改变。"
                         : "。")
                 + (saved
                         ? "已写入配置 forceAllBreakers（config/zombiesense-local.toml），重启后保持。"
@@ -238,7 +233,7 @@ public final class SenseCommands {
         BreakerZombies.setLightOverride(enabled);
         context.getSource().sendSuccess(() -> Component.literal(
                 "僵尸感知：主动拆光源已" + (enabled ? "开启" : "关闭")
-                        + "。没有目标也没有印象点可去的会拆僵尸会去拆 " + SenseConfig.LIGHT_SCAN_RADIUS.get()
+                        + "。没有目标也没有路径点可去的会拆僵尸会去拆 " + SenseConfig.LIGHT_SCAN_RADIUS.get()
                         + " 格内硬度 ≤ " + SenseConfig.LIGHT_SOURCE_MAX_HARDNESS.get()
                         + " 的光源（标签 zombiesense:light_sources，默认火把）。"), true);
         return enabled ? 1 : 0;
@@ -275,7 +270,7 @@ public final class SenseCommands {
         context.getSource().sendSuccess(() -> Component.literal(
                 "僵尸感知：主手方块搭路已" + (enabled ? "开启" : "关闭")
                         + "。" + (enabled
-                                ? "手里拿着方块的会拆僵尸在追人或走向印象点时，会横向搭桥、搭 45° 斜坡、原地垂直搭柱，每格消耗 1 个方块。"
+                                ? "手里拿着方块的会拆僵尸在追人或走向路径点时，会横向搭桥、搭 45° 斜坡、原地垂直搭柱，每格消耗 1 个方块。"
                                 : "手里有方块的僵尸也不会再搭路。")), true);
         return enabled ? 1 : 0;
     }

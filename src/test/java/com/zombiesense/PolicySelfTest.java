@@ -1,7 +1,7 @@
 package com.zombiesense;
 
 /**
- * 纯策略自检：不启动 Minecraft、不建世界，只验证启动额度、最小间隔与退避数值。
+ * 纯策略自检：不启动 Minecraft、不建世界，只验证启动额度、保留／退避数值、玩家距离分档和路径点寿命。
  * 通过 {@code gradlew.bat policyTest} 运行；不能替代游戏内寻路验收。
  */
 public final class PolicySelfTest {
@@ -19,6 +19,9 @@ public final class PolicySelfTest {
         heavyFailureCooldownIsFixed();
         seekFailureBackoffStartsOnlyAfterThreeMisses();
         jitterIsDeterministicAndBounded();
+        ordinaryTargetMemoryIsTenSeconds();
+        playerDistanceTiersRespectBoundaries();
+        pathpointLifetimeIsFixedFromCreation();
         System.out.println("PolicySelfTest: " + checks + " checks passed");
     }
 
@@ -82,6 +85,31 @@ public final class PolicySelfTest {
         }
         equal(0, RetryBackoff.jitter(123, 0), "zero range must have zero jitter");
         equal(0, RetryBackoff.jitter(123, -1), "negative range must have zero jitter");
+    }
+
+    private static void ordinaryTargetMemoryIsTenSeconds() {
+        equal(200L, TargetPolicyRules.ORDINARY_UNSEEN_MEMORY_TICKS,
+                "ordinary targeting memory should be 200 ticks");
+    }
+
+    private static void playerDistanceTiersRespectBoundaries() {
+        double heavyLimit = 35.0D * 35.0D;
+        check(TargetPolicyRules.withinHeavyPathRangeSqr(heavyLimit), "exactly 35 blocks should allow heavy paths");
+        check(!TargetPolicyRules.withinHeavyPathRangeSqr(Math.nextUp(heavyLimit)),
+                "anything beyond 35 blocks should use vanilla paths only");
+        double ignoreLimit = 70.0D * 70.0D;
+        check(TargetPolicyRules.canUsePlayerSqr(ignoreLimit), "exactly 70 blocks should still be followed");
+        check(!TargetPolicyRules.canUsePlayerSqr(Math.nextUp(ignoreLimit)),
+                "anything beyond 70 blocks should ignore the player");
+    }
+
+    private static void pathpointLifetimeIsFixedFromCreation() {
+        long expiresAt = PathPointLifetime.expiresAt(50L, 1000);
+        equal(1050L, expiresAt, "pathpoint should expire 1000 ticks after creation");
+        check(!PathPointLifetime.isExpired(1049L, expiresAt),
+                "pathpoint must survive before its 1000-tick lifetime ends");
+        check(PathPointLifetime.isExpired(1050L, expiresAt),
+                "pathpoint must expire exactly 1000 ticks after creation");
     }
 
     private static void check(boolean condition, String message) {

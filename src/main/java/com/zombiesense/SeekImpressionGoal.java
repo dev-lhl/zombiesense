@@ -1,26 +1,34 @@
 package com.zombiesense;
 
 import java.util.EnumSet;
+import java.util.Map;
+import java.util.WeakHashMap;
+
+import javax.annotation.Nullable;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.ai.goal.Goal;
 import net.minecraft.world.entity.monster.zombie.Zombie;
 import net.minecraft.world.level.pathfinder.Path;
 import net.minecraft.world.phys.Vec3;
 
 /**
- * 没有自身目标的僵尸朝最近的“索敌印象”移动。
+ * 没有自身目标的僵尸朝最近的、仍允许前往的群共享路径点移动。
  *
  * <p>实现只用原版 {@link net.minecraft.world.entity.ai.navigation.PathNavigation#createPath} +
  * {@link net.minecraft.world.entity.ai.navigation.PathNavigation#moveTo(Path, double)}：
- * 印象点很远时，原版 A* 会返回一条“走到搜索半径内最近可达点”的部分路径，僵尸走完后本 Goal 再从新位置继续寻路，
- * 一段一段接近，不修改原版寻路器。到达印象点附近后放弃本次目标，交给原版游荡 / 攻击行为。</p>
+ * 路径点很远时，原版 A* 会返回一条“走到搜索半径内最近可达点”的部分路径，僵尸走完后本 Goal 再从新位置继续寻路，
+ * 一段一段接近，不修改原版寻路器。到达路径点附近后放弃本次目标，交给原版游荡 / 攻击行为。</p>
  *
  * <p>优先级：本 Goal 只在 {@code getTarget() == null} 时工作；一旦被共享到目标，
  * 原版 {@code ZombieAttackGoal}（优先级更高）会接管，本 Goal 自动让位。</p>
  *
- * <p>运行期间登记“正在走向印象点”（{@link BreakerZombies#setSeeking}）：会拆僵尸只有在追逐目标或走向印象点时
+ * <p>v0.4.9 的路径点位置固定、全群共享。走向玩家留下的路径点时，僵尸与实时玩家的距离超过 70 格就不再前往；
+ * 超过 35 格仍可用原版寻路，只有 35 格内才允许重型寻路。</p>
+ *
+ * <p>运行期间登记“正在走向路径点”（{@link BreakerZombies#setSeeking}）：会拆僵尸只有在追逐目标或走向路径点时
  * 才允许含破坏的寻路，原版随机游荡不受影响。</p>
  *
  * <p>v0.4.5：把“接受了一条路”与“实际有前进”分开。原版对远处目标也会返回部分路径，{@code moveTo}
@@ -36,7 +44,7 @@ public final class SeekImpressionGoal extends Goal {
 
     private Impression impression;
 
-    /** 已经走到过的印象点位置：同一个位置不重复去，避免站在那顶着不走。 */
+    /** 已经走到过的路径点位置：同一个位置不重复去，避免站在那顶着不走。 */
     private Vec3 lastArrivedPos;
 
     private long blockedUntilTick;
@@ -57,6 +65,9 @@ public final class SeekImpressionGoal extends Goal {
     private boolean awaitingProgress;
 
     private static final double PROGRESS_DISTANCE = 0.25D;
+
+    /** 正在走向的路径点，供寻路 Mixin 判断玩家距离；僵尸卸载后由弱引用清理。 */
+    private static final Map<Zombie, Impression> CURRENT = new WeakHashMap<>();
 
     public SeekImpressionGoal(Zombie zombie) {
         this.zombie = zombie;
@@ -91,7 +102,9 @@ public final class SeekImpressionGoal extends Goal {
         if (group == null) {
             return false;
         }
-        Impression candidate = group.nearestImpression(this.zombie.position());
+        Impression candidate = group.nearestImpression(
+                this.zombie.position(),
+                impression -> ZombieTargetPolicy.canSeekImpression(impression, this.zombie, level));
         if (candidate == null) {
             return false;
         }
@@ -120,6 +133,9 @@ public final class SeekImpressionGoal extends Goal {
         if (manager == null) {
             return false;
         }
+        if (!ZombieTargetPolicy.canSeekImpression(this.impression, this.zombie, level)) {
+            return false;
+        }
         SenseGroup group = manager.groupOf(this.zombie);
         return group != null && group.impressions.get(this.impression.targetId) == this.impression;
     }
@@ -127,8 +143,9 @@ public final class SeekImpressionGoal extends Goal {
     @Override
     public void start() {
         BreakerZombies.setSeeking(this.zombie, true);
+        CURRENT.put(this.zombie, this.impression);
         this.arrived = false;
-        // 每个新 Goal 运行都从干净的无进展计数开始；否则上一个印象留下的失败次数会连累新目标。
+        // 每个新 Goal 运行都从干净的无进展计数开始；否则上一个路径点留下的失败次数会连累新目标。
         this.failedAttempts = 0;
         this.repathCooldown = 0;
         this.progressTargetPos = null;
@@ -139,6 +156,7 @@ public final class SeekImpressionGoal extends Goal {
     @Override
     public void stop() {
         BreakerZombies.setSeeking(this.zombie, false);
+        CURRENT.remove(this.zombie, this.impression);
         this.impression = null;
         this.arrived = false;
         this.zombie.getNavigation().stop();
@@ -147,6 +165,11 @@ public final class SeekImpressionGoal extends Goal {
     @Override
     public boolean requiresUpdateEveryTick() {
         return false;
+    }
+
+    @Nullable
+    static Impression currentImpression(Mob mob) {
+        return mob instanceof Zombie zombie ? CURRENT.get(zombie) : null;
     }
 
     @Override
@@ -163,7 +186,7 @@ public final class SeekImpressionGoal extends Goal {
             return;
         }
         if (this.progressTargetPos == null || this.progressTargetPos.distanceToSqr(this.impression.pos) > 1.0E-6D) {
-            // 活跃印象会跟着目标移动。换了参照点不算失败，也不把旧位置上的进展算到新位置头上。
+            // 换成另一枚路径点时不把旧位置的进展算到新位置头上；v0.4.9 的同一枚点位置固定。
             this.progressTargetPos = this.impression.pos;
             this.bestDistance = distance;
             this.awaitingProgress = false;
