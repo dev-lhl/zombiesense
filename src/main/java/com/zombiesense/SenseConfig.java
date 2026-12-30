@@ -3,7 +3,10 @@ package com.zombiesense;
 import net.neoforged.neoforge.common.ModConfigSpec;
 
 /**
- * 全部可调参数。文件位置：{@code config/zombiesense-local.toml}
+ * 全局（LOCAL）配置：总开关 + 各项数值调校。文件位置：{@code config/zombiesense-local.toml}
+ *
+ * <p>v5 起“局内选项 / 高级选项”搬到存档级配置 {@link WorldConfig}（随存档保存、每张地图可不同）；
+ * 主页配置页只暴露 {@link #ENABLED} 这一个全局开关。本类其余参数属于文件级调校，不在配置页里显示。</p>
  *
  * <p>v0.4.9 起路径点只在整群丢失目标后创建一次，位置固定，经过 {@code pathpointLifetimeTicks} 后销毁。</p>
  */
@@ -57,16 +60,7 @@ public final class SenseConfig {
                     "默认 560，与原版 follow_range=35 时约 35×16 的访问上限一致。降低可限制最坏单次耗时，但复杂缺口可能搜不到。")
             .defineInRange("heavyPathMaxVisitedNodes", 560, 32, 4096);
 
-    public static final ModConfigSpec.IntValue HEAVY_PATH_SEARCHES_PER_TICK = BUILDER
-            .comment("每个维度每 tick 最多启动几次重型兜底搜索；0 = 不兜底，只保留原版寻路。",
-                    "拿不到额度的请求不记失败，下次导航重试再申请；避免一群僵尸在同一 tick 一起跑重型 A*。")
-            .defineInRange("heavyPathSearchesPerTick", 1, 0, 32);
-
-    public static final ModConfigSpec.IntValue HEAVY_PATH_MIN_START_INTERVAL_TICKS = BUILDER
-            .comment("两次获准启动重型兜底之间至少间隔多少 tick。默认 2，与 heavyPathSearchesPerTick=1 配合，",
-                    "每个维度最多每 2 tick 启动一次。若每 tick 次数大于 1，则在获准的同一 tick 最多启动该次数，",
-                    "之后仍须等待这个间隔；设为 1 恢复旧的每 tick 独立额度。")
-            .defineInRange("heavyPathMinStartIntervalTicks", 2, 1, 1200);
+    // v5：每维度每 2 tick 一次的重型寻路额度已改为“每区块冷却 + 顺位排队”，见 WorldConfig 与 HeavyPathScheduler。
 
     public static final ModConfigSpec.BooleanValue SEEK_IMPRESSIONS = BUILDER
             .comment("没有自身目标的僵尸，是否朝最近的、仍允许前往的路径点移动。")
@@ -98,18 +92,8 @@ public final class SenseConfig {
             .comment("输出群 / 路径点创建、丢失、销毁的详细日志。")
             .define("logVerbose", false);
 
-    public static final ModConfigSpec.BooleanValue BREAK_BLOCKS = BUILDER
-            .comment("“会拆僵尸”（原版带 canBreakDoors 属性、困难下会拆木门的僵尸）是否把硬度不超过 breakableMaxHardness",
-                    "的实心方块视为可寻路、可拆除。拆除仍尊重 mobGriefing 与保护类 mod。")
-            .define("breakBlocks", true);
-
-    public static final ModConfigSpec.BooleanValue FORCE_ALL_BREAKERS = BUILDER
-            .comment("难度开关：true = 所有新刷新的僵尸（自然生成、刷怪蛋、/summon、增援、spawnpack；不含区块加载进来的）",
-                    "都带 canBreakDoors，也就是全部成为“会拆僵尸”，并让披甲判定默认通过、必然能捡且拾取范围和玩家一样大。",
-                    "v0.4.9 起局内命令改名为 /zombiesense insane [true|false]，会同时改写并保存这一项，重启后保持；",
-                    "配置键仍叫 forceAllBreakers 以兼容旧配置。直接改这个文件也生效。",
-                    "只影响设置之后新刷新的僵尸，已经存在的僵尸不会变。默认 false。")
-            .define("forceAllBreakers", false);
+    // v5：breakBlocks（寻路含破坏）、buildPath（寻路含搭建）、forceAllBreakers（彻底疯狂）、
+    // 僵尸必然披甲、不生成小僵尸、对哪些僵尸生效 → 全部是存档级配置，见 WorldConfig。
 
     public static final ModConfigSpec.BooleanValue BREAKER_SENSE_THROUGH_WALLS = BUILDER
             .comment("会拆僵尸是否隔着“它能拆的方块”索敌（不是无条件透视）：只在挡住视线的碰撞方块全部满足 isBreakable",
@@ -157,15 +141,11 @@ public final class SenseConfig {
             .defineInRange("lightSourceScanIntervalTicks", 20, 5, 200);
 
     public static final ModConfigSpec.BooleanValue STACK_PICKUP = BUILDER
-            .comment("僵尸主手已经拿着方块物品时，地上的同类方块（同物品、同组件）继续并进主手那一组（最多到一组上限）。",
-                    "原版只捡一次：主手不空就不会再捡同类方块。只影响方块物品，其它物品的拾取规则不变。")
+            .comment("僵尸主手或副手已经拿着正常方块时，地上的同类方块（同物品、同组件）继续并进那一组（最多到一组上限）。",
+                    "原版只捡一次：手不空就不会再捡同类方块。只影响正常方块，其它物品的拾取规则不变。")
             .define("stackPickup", true);
 
-    public static final ModConfigSpec.BooleanValue BUILD_PATH = BUILDER
-            .comment("会拆僵尸在追逐目标或走向路径点时，能否用主手里的方块搭路：横向搭桥（含跨水 / 岩浆）、45° 斜坡、",
-                    "原地垂直向上搭柱。每搭一格消耗主手 1 个方块；没路可走或绕路更便宜时才搭。",
-                    "放置尊重 mobGriefing 与保护类 mod。局内可用 /zombiesense build 临时开关。")
-            .define("buildPath", true);
+    // v5：是否允许搭路（buildPath）是存档级配置“寻路含搭建”，见 WorldConfig；这里只保留搭路的数值调校。
 
     public static final ModConfigSpec.DoubleValue BUILD_PATH_COST = BUILDER
             .comment("搭路寻路：A* 里每搭一格要额外付出的“格”数代价（与拆方块的破坏代价同一算法）。越大越倾向绕路，",

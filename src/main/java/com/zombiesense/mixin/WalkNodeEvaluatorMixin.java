@@ -3,6 +3,7 @@ package com.zombiesense.mixin;
 import com.zombiesense.BreakPathfinding;
 import com.zombiesense.BreakPathfinding.Session;
 import com.zombiesense.BreakerZombies;
+import com.zombiesense.HeavyPathCapability;
 import com.zombiesense.BuildPathfinding;
 import com.zombiesense.PathFallback;
 
@@ -59,10 +60,10 @@ public abstract class WalkNodeEvaluatorMixin {
     @Unique
     private static Mob zombiesense$breaker(Object evaluator) {
         Mob mob = ((NodeEvaluatorAccessor) evaluator).zombiesense$mob();
-        return mob != null && BreakerZombies.isHeavyPathfinding(mob) ? mob : null;
+        return mob != null && BreakerZombies.capabilityOf(mob) != HeavyPathCapability.NONE ? mob : null;
     }
 
-    /** 含破坏寻路的会话；默认只在原版失败后的兜底搜索里返回非 null。 */
+    /** 含破坏／搭建寻路的会话（v5：携带本次能力）；默认只在原版失败后的兜底搜索里返回非 null。 */
     @Unique
     private BreakPathfinding.Session zombiesense$session() {
         Mob mob = zombiesense$breaker(this);
@@ -74,10 +75,12 @@ public abstract class WalkNodeEvaluatorMixin {
             return cached;
         }
         NodeEvaluatorAccessor accessor = (NodeEvaluatorAccessor) this;
-        Session session = new BreakPathfinding.Session(mob, accessor.zombiesense$context(),
+        HeavyPathCapability capability = BreakerZombies.capabilityOf(mob);
+        Session session = new BreakPathfinding.Session(mob, accessor.zombiesense$context(), capability,
                 accessor.zombiesense$nodes(), this.zombiesense$penalized);
         this.zombiesense$cachedSession = session;
-        this.zombiesense$buildBlock = BuildPathfinding.buildBlockFor(mob);
+        // v5：只有带搭建预算的会话才追加搭建节点；手里有方块但不会拆的僵尸只拿到这一半。
+        this.zombiesense$buildBlock = capability.canBuild() ? BuildPathfinding.buildBlockFor(mob) : null;
         return session;
     }
 
@@ -130,7 +133,7 @@ public abstract class WalkNodeEvaluatorMixin {
     )
     private void zombiesense$chargeBreak(int x, int y, int z, PathType pathType, float cost, CallbackInfoReturnable<Node> cir) {
         Session session = this.zombiesense$session();
-        if (session == null) {
+        if (session == null || !session.canBreak()) {
             return;
         }
         session.addPenalty(cir.getReturnValue(), BreakPathfinding.nodePenalty(session.context, x, y, z));
@@ -146,10 +149,17 @@ public abstract class WalkNodeEvaluatorMixin {
         if (session == null) {
             return;
         }
-        int count = BreakPathfinding.dropDiagonalBreaks(neighbors, pos, cir.getReturnValueI(), session.context);
-        count = BreakPathfinding.addVerticalBreakMoves(neighbors, pos, count, session);
-        // 搭路（v0.4.0）：手里有方块时再追加横桥 / 45° 斜坡 / 垂直搭柱三类节点。
-        count = BuildPathfinding.addBuildMoves(neighbors, pos, count, session, this.zombiesense$buildBlock);
-        cir.setReturnValue(count);
+        int count = cir.getReturnValueI();
+        if (session.canBreak()) {
+            count = BreakPathfinding.dropDiagonalBreaks(neighbors, pos, count, session.context);
+            count = BreakPathfinding.addVerticalBreakMoves(neighbors, pos, count, session);
+        }
+        // 搭路（v0.4.0；v5 起不要求会拆）：手里有方块时再追加横桥 / 45° 斜坡 / 垂直搭柱三类节点。
+        if (session.capability.canBuild()) {
+            count = BuildPathfinding.addBuildMoves(neighbors, pos, count, session, this.zombiesense$buildBlock);
+        }
+        if (count != cir.getReturnValueI()) {
+            cir.setReturnValue(count);
+        }
     }
 }

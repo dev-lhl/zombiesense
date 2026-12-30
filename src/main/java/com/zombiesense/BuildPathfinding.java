@@ -5,13 +5,13 @@ import com.zombiesense.BreakPathfinding.Session;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.CollisionGetter;
 import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.FallingBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.pathfinder.Node;
 import net.minecraft.world.level.pathfinder.PathType;
@@ -23,8 +23,8 @@ import net.neoforged.neoforge.event.EventHooks;
 import org.jspecify.annotations.Nullable;
 
 /**
- * 搭路寻路：给“手里拿着方块的会拆僵尸”的 A* 补上原版没有的三类移动。每一步都要先放一块主手里的方块，
- * 所以每个搭建节点都带 {@code buildPathCost} 的代价，绕路更便宜时 A* 不会选它。
+ * 搭路寻路：给“手里拿着正常方块的受管僵尸”的 A* 补上原版没有的三类移动。每一步都要先放一块手里的方块
+ * （v5 起优先用副手，主手是方块时也可以），所以每个搭建节点都带 {@code buildPathCost} 的代价，绕路更便宜时 A* 不会选它。
  *
  * <ul>
  *     <li><b>横向搭桥</b>：同层相邻格是空气、它的正下方是空的（空气 / 水 / 岩浆）→ 在下方放一块；</li>
@@ -36,7 +36,7 @@ import org.jspecify.annotations.Nullable;
  * 返回不可走，永远不会“在空中补一块地板”。这里在同一张邻居表的末尾追加搭建节点（类型 {@code WALKABLE}、代价 = 搭建代价），
  * 原版的掉落节点照旧保留：缺口不深、能直接跳下去时掉落更便宜，A* 自然不搭。</p>
  *
- * <p>A* 不记录“手里还剩几块”，所以代价与剩余数量无关；方块用完后 {@link #buildBlockFor} 返回 null，
+ * <p>A* 不记录“手里还剩几块”，所以代价与剩余数量无关；方块用完后 {@link #heldBuildBlock} 返回 null，
  * 下一次寻路就不再出现搭建节点，走到一半的僵尸会在缺口前停下、改走别的路。</p>
  *
  * <p>只沿四个正交方向搭，不搭斜向桥；放置条件见 {@link #canPlaceSupportInSnapshot}。</p>
@@ -53,34 +53,34 @@ public final class BuildPathfinding {
     }
 
     /**
-     * 这只生物现在能不能用主手搭路。返回要放的方块，null = 不能（功能关着、没在追 / 找、主手没有可用的方块、
-     * mobGriefing 不允许）。每次寻路调用一次，结果在同一搜索内复用。
+     * 手里可以用来搭路的方块及其所在槽位。
      */
-    public static @Nullable Block buildBlockFor(Mob mob) {
-        if (!BreakerZombies.buildPathEnabled() || !BreakerZombies.isBreakPathfinding(mob)) {
-            return null;
-        }
-        Block block = heldBuildBlock(mob);
-        if (block == null) {
-            return null;
-        }
-        if (!(mob.level() instanceof ServerLevel serverLevel) || !EventHooks.canEntityGrief(serverLevel, mob)) {
-            return null;
-        }
-        return block;
+    public record HeldBlock(Block block, EquipmentSlot slot) {
     }
 
-    /** 主手里的方块物品对应的方块（至少 1 个，且放下后是完整的一格、不会掉落）；没有则 null。 */
-    public static @Nullable Block heldBuildBlock(Mob mob) {
-        ItemStack held = mob.getMainHandItem();
-        if (held.isEmpty() || !(held.getItem() instanceof BlockItem blockItem)) {
-            return null;
+    /**
+     * 这只生物现在能不能用手里的方块搭路。返回要放的方块，null = 不能（功能关着、受管前提不满足、手里没有
+     * 正常方块、mobGriefing 不允许）。每次寻路调用一次，结果在同一搜索内复用。
+     */
+    public static @Nullable Block buildBlockFor(Mob mob) {
+        HeldBlock held = heldBuildBlock(mob);
+        return held != null && BreakerZombies.canBuild(mob) ? held.block() : null;
+    }
+
+    /**
+     * 手里的正常方块：v5 起<b>副手优先</b>（副手只存方块），副手没有再看主手；都没有则 null。
+     * “正常方块”见 {@link DualWield#isNormalBlockItem}。
+     */
+    public static @Nullable HeldBlock heldBuildBlock(Mob mob) {
+        ItemStack offhand = mob.getOffhandItem();
+        if (DualWield.isNormalBlockItem(offhand) && offhand.getItem() instanceof BlockItem offhandItem) {
+            return new HeldBlock(offhandItem.getBlock(), EquipmentSlot.OFFHAND);
         }
-        Block block = blockItem.getBlock();
-        if (block instanceof FallingBlock || block.defaultBlockState().hasBlockEntity()) {
-            return null;
+        ItemStack main = mob.getMainHandItem();
+        if (DualWield.isNormalBlockItem(main) && main.getItem() instanceof BlockItem mainItem) {
+            return new HeldBlock(mainItem.getBlock(), EquipmentSlot.MAINHAND);
         }
-        return block;
+        return null;
     }
 
     /**

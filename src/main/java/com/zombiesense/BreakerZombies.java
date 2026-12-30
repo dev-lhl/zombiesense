@@ -5,33 +5,31 @@ import java.util.Set;
 import java.util.WeakHashMap;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.monster.zombie.Zombie;
-import net.minecraft.world.entity.monster.zombie.ZombifiedPiglin;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.block.state.BlockState;
+import net.neoforged.neoforge.event.EventHooks;
 
 /**
- * “会拆僵尸”：原版带 {@code canBreakDoors} 属性（困难下会拆木门）的僵尸。
+ * v5 的行为门控集中地：一只僵尸此刻能拆吗、能搭吗、是否在追 / 找，以及重型寻路该给它哪种预算。
  *
- * <p>本 mod 把这类僵尸的能力从“木门”推广到<b>硬度在 {@code [0, breakableMaxHardness]} 闭区间的实心方块</b>：</p>
- * <ul>
- *     <li><b>寻路</b>（v0.3.0 起只在<b>追逐目标或走向路径点</b>，且玩家不超过 35 格时启用）：这些方块在 A* 里视为可走并按硬度加破坏代价，
- *         细节见 {@link BreakPathfinding}；</li>
- *     <li><b>拆除</b>：走到跟前后由 {@link BreakBlocksGoal} 拆掉，耗时 = 硬度 × {@code breakTicksPerHardness}；</li>
- *     <li>木门仍交给原版拆门逻辑处理寻路，拆除则由 {@link BreakBlocksGoal} 兜底（非困难难度原版拆不了）。</li>
- * </ul>
+ * <p>“会拆僵尸”= 原版带 {@code canBreakDoors} 属性（困难下会拆木门）的僵尸。本 mod 把它的能力推广到
+ * <b>硬度在 {@code [0, breakableMaxHardness]} 闭区间的实心方块</b>：寻路时视为可走并按硬度加代价
+ * （{@link BreakPathfinding}），走到跟前由 {@link BreakBlocksGoal} 拆掉，耗时 = 硬度 × {@code breakTicksPerHardness}。</p>
  *
- * <p>“会拆”与否只看 {@link Zombie#canBreakDoors()}；配置 {@code forceAllBreakers}（局内用
- * {@code /zombiesense insane} 改写并保存，v0.4.2 起持久化）打开后，新刷新的僵尸全部带上这个属性。</p>
+ * <p>v5 起是否允许拆 / 搭是存档级配置（{@link WorldConfig#BREAK_PATH} / {@link WorldConfig#BUILD_PATH}）；
+ * <b>手里有正常方块的僵尸即使不会拆也能启用重型寻路，但只有搭建预算</b>（{@link HeavyPathCapability#BUILD}）。
+ * 所有判断都以 {@link WorldConfig#active()}（全局开关 + 本存档启用）和“对哪些僵尸生效”为前提。</p>
  *
  * <p>本类还登记“此刻是否正在走向路径点”（{@link #setSeeking}）：寻路 Mixin 只能看到 Mob，用这张弱引用表区分
- * “朝路径点走”和“原版随机游荡”——两者都没有目标，但只有前者允许拆墙。</p>
+ * “朝路径点走”和“原版随机游荡”——两者都没有目标，但只有前者允许拆墙 / 搭路。</p>
  */
 public final class BreakerZombies {
 
     /** 正在走向路径点的僵尸（弱引用，僵尸卸载后自动清理）。只在服务端主线程读写。 */
-    private static final Set<Zombie> SEEKING = Collections.newSetFromMap(new WeakHashMap<>());
+    private static final Set<Mob> SEEKING = Collections.newSetFromMap(new WeakHashMap<>());
 
     /** 破坏光源开关覆盖：null = 跟随配置，true/false = 命令强制。 */
     private static volatile Boolean lightOverride;
@@ -39,71 +37,134 @@ public final class BreakerZombies {
     /** 拆方块掉落开关覆盖：null = 跟随配置，true/false = 命令强制。会拆僵尸拆什么都走这一个开关。 */
     private static volatile Boolean dropsOverride;
 
-    /** 搭路开关覆盖：null = 跟随配置，true/false = 命令强制。 */
-    private static volatile Boolean buildOverride;
-
     private BreakerZombies() {
     }
 
-    /** “所有新刷新的僵尸都会拆”的难度开关：读取配置 {@code forceAllBreakers}（v0.4.2 起持久化）。 */
+    // ------------------------------------------------------------------
+    // 启用前提
+    // ------------------------------------------------------------------
+
+    /** “彻底疯狂”：所有新刷新的僵尸都会拆。读取存档级配置 {@code insane}。 */
     public static boolean forceAllSpawns() {
-        return SenseConfig.FORCE_ALL_BREAKERS.get();
+        return WorldConfig.active() && WorldConfig.effectiveInsane();
     }
 
     /**
-     * 改写并保存难度开关 {@code forceAllBreakers}（v0.4.2：长期有效，重启后保持）。
-     *
-     * <p>先改内存值让本局立即生效，再写回 {@code config/zombiesense-local.toml}；写文件失败时记日志并返回 false
-     * （本局仍生效，但重启后不会保留），由命令如实提示。</p>
+     * 改写并保存“彻底疯狂”（存档级自定义值）。预设生效时只改自定义存的值，要等切回【自定义】才生效。
+     * 先改内存值，再写回存档配置；
+     * 写文件失败时记日志并返回 false（本局仍生效），由命令如实提示。
      */
     public static boolean setForceAllSpawns(boolean enabled) {
-        SenseConfig.FORCE_ALL_BREAKERS.set(enabled);
-        try {
-            SenseConfig.SPEC.save();
-            return true;
-        } catch (RuntimeException e) {
-            ZombieSenseMod.LOGGER.warn("[僵尸感知] 写入 forceAllBreakers=" + enabled
-                    + " 到配置文件失败；本局仍生效，重启后不会保留。", e);
+        WorldConfig.INSANE.set(enabled);
+        return WorldConfig.save();
+    }
+
+    /** 这只僵尸现在是否按本 mod 的“会拆僵尸”处理：启用中 + 寻路含破坏 + 带拆门属性 + 在生效列表里。 */
+    public static boolean isBreaker(Zombie zombie) {
+        return WorldConfig.effectiveBreakPath() && zombie.canBreakDoors() && HordeZombies.isHordeZombie(zombie);
+    }
+
+    /** Mob 版本，供寻路 Mixin 使用：非僵尸一律不算。 */
+    public static boolean isBreaker(Mob mob) {
+        return mob instanceof Zombie zombie && isBreaker(zombie);
+    }
+
+    /** 这只僵尸现在能不能用手里的方块搭路：启用中 + 寻路含搭建 + 受管 + 手里有正常方块 + mobGriefing 允许。 */
+    public static boolean canBuild(Mob mob) {
+        if (!(mob instanceof Zombie zombie) || !HordeZombies.isHordeZombie(zombie)
+                || !WorldConfig.effectiveBuildPath() || BuildPathfinding.heldBuildBlock(mob) == null) {
             return false;
         }
+        // 与真正放置前同一道门：mobGriefing 不允许就当作手里没有可用方块。
+        return mob.level() instanceof ServerLevel serverLevel
+                && EventHooks.canEntityGrief(serverLevel, mob);
     }
 
-    /** 这只僵尸现在是否按本 mod 的“会拆僵尸”处理：总开关与拆方块功能开着 + 带拆门属性。 */
-    public static boolean isBreaker(Zombie zombie) {
-        return SenseConfig.ENABLED.get() && SenseConfig.BREAK_BLOCKS.get() && zombie.canBreakDoors();
+    /** 这只僵尸此刻的重型寻路能力：拆预算看“会拆”，搭建预算看手里有没有方块。 */
+    public static HeavyPathCapability heavyCapability(Mob mob) {
+        if (!(mob instanceof Zombie zombie) || !HordeZombies.isHordeZombie(zombie)) {
+            return HeavyPathCapability.NONE;
+        }
+        return HeavyPathCapability.of(isBreaker(zombie), canBuild(mob));
     }
 
-    /** Mob 版本，供寻路 Mixin 使用；僵尸猪灵和其它生物不算。 */
-    public static boolean isBreaker(Mob mob) {
-        return mob instanceof Zombie zombie && !(mob instanceof ZombifiedPiglin) && isBreaker(zombie);
+    /** 是否正在追逐目标或走向路径点（原版游荡、穿村等无目的寻路一律不启用重型规则）。 */
+    public static boolean isEngaged(Mob mob) {
+        return mob.getTarget() != null || isSeeking(mob);
+    }
+
+    /** 玩家距离分档是否允许重型寻路（追玩家 / 走向玩家路径点时看实时距离，见 {@link ZombieTargetPolicy}）。 */
+    public static boolean inHeavyRange(Mob mob) {
+        return ZombieTargetPolicy.allowsHeavyPathfinding(mob);
     }
 
     /**
-     * v0.4.3：breaker 开关下，是否让原版的“是否披甲”判定默认通过。
+     * v0.4.5 起默认“原版优先”：只有 {@link PathFallback} 正在为这只僵尸执行兜底、或它持有调度器票据时，
+     * 本次实际搜索才允许把拆、搭邻居交给 {@link BreakPathfinding} / {@link BuildPathfinding}；
+     * 普通追击与寻路完全使用原版邻居。旧的总是重型策略仍按配置切回，供对照与回滚。
      *
-     * <p>只作用于 {@code Mob#populateDefaultEquipmentSlots} 里的那一次概率门槛（0.15 × 特殊难度系数），
-     * 由 {@code MobArmorMixin} 在结果上动手；材质、件数、附魔仍全走原版。只看 {@code Zombie}（僵尸猪灵本来
-     * 就重写了该方法、不经过这个门槛，这里再排除一次与 {@link #isBreaker(Mob)} 的“不算僵尸猪灵”保持一致）；
-     * 同用这个 {@code super} 方法的骷髅等其它生物不算。开关关闭时返回 false，披甲完全是原版概率。</p>
+     * @return 本次搜索生效的能力；{@link HeavyPathCapability#NONE} 表示按原版走
+     */
+    public static HeavyPathCapability capabilityOf(Mob mob) {
+        HeavyPathCapability armed = PathFallback.armedCapability(mob);
+        if (armed != null) {
+            return armed;
+        }
+        if (SenseConfig.VANILLA_FIRST_PATHFINDING.get()) {
+            return HeavyPathCapability.NONE;
+        }
+        return heavyCandidate(mob);
+    }
+
+    /** 有资格申请重型寻路（能力非空 + 在追 / 找 + 距离允许），不管此刻是否真的启用。 */
+    public static HeavyPathCapability heavyCandidate(Mob mob) {
+        HeavyPathCapability capability = heavyCapability(mob);
+        if (capability == HeavyPathCapability.NONE || !isEngaged(mob) || !inHeavyRange(mob)) {
+            return HeavyPathCapability.NONE;
+        }
+        return capability;
+    }
+
+    /** 兼容旧调用：本次搜索是否允许重型规则。 */
+    public static boolean isHeavyPathfinding(Mob mob) {
+        return capabilityOf(mob) != HeavyPathCapability.NONE;
+    }
+
+    /** 是否在追逐目标或走向路径点，且玩家距离允许重型寻路（与申请条件一致）。 */
+    public static boolean isBreakPathfinding(Mob mob) {
+        return heavyCandidate(mob) != HeavyPathCapability.NONE;
+    }
+
+    /** {@link BreakBlocksGoal} 现在是否允许动手：会拆 + 在追 / 找 + 距离允许。 */
+    public static boolean canBreakNow(Zombie zombie) {
+        return isBreaker(zombie) && isEngaged(zombie) && inHeavyRange(zombie);
+    }
+
+    /** {@link BuildPathGoal} 现在是否允许搭：能搭 + 在追 / 找 + 距离允许。 */
+    public static boolean canBuildNow(Mob mob) {
+        return canBuild(mob) && isEngaged(mob) && inHeavyRange(mob);
+    }
+
+    /**
+     * 僵尸“必定披甲”：存档级配置开着时，让原版“是否披甲”的概率判定默认通过。
+     * 只作用于 {@code Mob#populateDefaultEquipmentSlots} 的那一次门槛，由 {@code MobArmorMixin} 在结果上动手。
      */
     public static boolean shouldForceArmorRoll(Mob mob) {
-        return SenseConfig.ENABLED.get() && forceAllSpawns()
+        return WorldConfig.active() && WorldConfig.effectiveAlwaysArmored()
                 && mob instanceof Zombie zombie && HordeZombies.isHordeZombie(zombie);
     }
 
     /**
-     * v0.4.1：会拆僵尸必然能捡东西，且拾取范围和玩家一样大。
-     *
-     * <p>原版 {@code Zombie#finalizeSpawn} 只按 {@code 0.55 × 难度系数} 的概率给 {@code CanPickUpLoot}
-     * （测试存档里刷怪蛋生成的僵尸就是 0），没开拾取的僵尸脚边有方块也永远不会捡。另外原版 Mob 的拾取范围
-     * 是碰撞箱外扩 (1, 0, 1)，比玩家（外扩 1.0 / 0.5 / 1.0）少半格高，也小于拆方块的 1.5 格。
-     * 这里统一用“是不是会拆僵尸”判断：{@link ZombieSenseEvents#onEntityJoinLevel} 给它开拾取，
-     * {@code MobMixin} 把它的拾取范围换成玩家的范围。{@code /zombiesense insane true} 之后新刷新的僵尸
-     * 全部是会拆僵尸，所以全部必然捡、范围同玩家。</p>
+     * 会拆僵尸必然能捡东西，且拾取范围和玩家一样大（原版只按 0.55 × 难度系数随机给 CanPickUpLoot）。
+     * 由 {@link ZombieSenseEvents#onEntityJoinLevel} 开拾取，{@code MobMixin} 换拾取范围。
      */
     public static boolean hasPlayerSizedPickup(Mob mob) {
-        return mob instanceof Zombie zombie && HordeZombies.isHordeZombie(zombie) && isBreaker(zombie);
+        return mob instanceof Zombie zombie && isBreaker(zombie);
     }
+
+    // ------------------------------------------------------------------
+    // 正在走向路径点
+    // ------------------------------------------------------------------
 
     /** 标记 / 取消“正在走向路径点”。由 {@link SeekImpressionGoal} 在 start / stop 时调用。 */
     public static void setSeeking(Zombie zombie, boolean seeking) {
@@ -118,35 +179,9 @@ public final class BreakerZombies {
         return SEEKING.contains(mob);
     }
 
-    /**
-     * 含破坏的寻路现在是否生效：会拆僵尸 + （正在追逐目标 或 正在走向路径点）+ 玩家距离不超过 35 格。
-     * 原版游荡、穿村等无目的寻路一律按原版规则走，不会凭空拆墙；超过 35 格的玩家目标只允许原版寻路。
-     */
-    public static boolean isBreakPathfinding(Mob mob) {
-        return SenseConfig.ENABLED.get()
-                && isBreaker(mob)
-                && (mob.getTarget() != null || isSeeking(mob))
-                && ZombieTargetPolicy.allowsHeavyPathfinding(mob);
-    }
-
-    /**
-     * v0.4.5：本次实际搜索是否允许把拆、搭邻居交给 {@link BreakPathfinding} / {@link BuildPathfinding}。
-     *
-     * <p>默认“原版优先”时，只有 {@link PathFallback} 正在为这只僵尸执行兜底才返回 true；普通追击与寻路
-     * 完全使用原版邻居。旧的总是重型策略仍按 {@link #isBreakPathfinding} 全程启用，供对照和回滚。</p>
-     */
-    public static boolean isHeavyPathfinding(Mob mob) {
-        if (SenseConfig.VANILLA_FIRST_PATHFINDING.get()) {
-            // 热路径：普通寻路每个节点都会问一次；只有兜底临时标记命中的那只僵尸才返回 true。
-            return PathFallback.isArmedFor(mob);
-        }
-        return isBreakPathfinding(mob);
-    }
-
-    /** {@link BreakBlocksGoal} 现在是否允许动手：与寻路条件一致。 */
-    public static boolean canBreakNow(Zombie zombie) {
-        return isBreakPathfinding(zombie);
-    }
+    // ------------------------------------------------------------------
+    // 方块判定
+    // ------------------------------------------------------------------
 
     /** 这个位置的方块是否“会拆僵尸”可以拆：有碰撞、不是流体、硬度在闭区间内。容器也一样拆，内容物按原版掉落。 */
     public static boolean isBreakable(BlockGetter level, BlockPos pos) {
@@ -186,7 +221,7 @@ public final class BreakerZombies {
     }
 
     // ------------------------------------------------------------------
-    // 光源
+    // 开关（配置 + 命令覆盖）
     // ------------------------------------------------------------------
 
     public static void setLightOverride(Boolean enabled) {
@@ -197,24 +232,21 @@ public final class BreakerZombies {
         return lightOverride;
     }
 
-    /** 是否启用“主动破坏光源”：命令覆盖优先，否则跟随配置。 */
+    /**
+     * 是否启用“主动破坏光源”：命令覆盖优先，否则跟随配置；并且受“寻路含破坏”总约束——
+     * 存档关掉破坏后僵尸什么都不拆，包括火把。
+     */
     public static boolean lightBreakingEnabled() {
+        if (!WorldConfig.effectiveBreakPath()) {
+            return false;
+        }
         Boolean override = lightOverride;
         return override != null ? override : SenseConfig.BREAK_LIGHT_SOURCES.get();
     }
 
-    // ------------------------------------------------------------------
-    // 掉落
-    // ------------------------------------------------------------------
-
-    public static void setBuildOverride(Boolean enabled) {
-        buildOverride = enabled;
-    }
-
-    /** 是否允许用主手方块搭路：命令覆盖优先，否则跟随配置。 */
+    /** 是否允许用手里方块搭路：存档级配置“寻路含搭建”。 */
     public static boolean buildPathEnabled() {
-        Boolean override = buildOverride;
-        return override != null ? override : SenseConfig.BUILD_PATH.get();
+        return WorldConfig.active() && WorldConfig.effectiveBuildPath();
     }
 
     public static void setDropsOverride(Boolean enabled) {

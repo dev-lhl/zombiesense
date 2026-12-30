@@ -51,21 +51,31 @@ public final class BreakPathfinding {
     public static final class Session {
         public final Mob mob;
         public final PathfindingContext context;
+        /** 本次搜索启用的能力（v5）：只有带拆预算时才把可拆方块改判为可走、追加含破坏的移动。 */
+        public final HeavyPathCapability capability;
         private final Int2ObjectMap<Node> nodes;
         private final LongSet penalized;
 
-        public Session(Mob mob, PathfindingContext context, Int2ObjectMap<Node> nodes, LongSet penalized) {
+        public Session(Mob mob, PathfindingContext context, HeavyPathCapability capability,
+                Int2ObjectMap<Node> nodes, LongSet penalized) {
             this.mob = mob;
             this.context = context;
+            this.capability = capability;
             this.nodes = nodes;
             this.penalized = penalized;
         }
 
         /** 破坏代价只加一次：同一节点会被多个邻居反复生成。 */
         public void addPenalty(Node node, float penalty) {
-            if (node != null && penalty > 0.0F && this.penalized.add(BlockPos.asLong(node.x, node.y, node.z))) {
+            if (this.capability.canBreak() && node != null && penalty > 0.0F
+                    && this.penalized.add(BlockPos.asLong(node.x, node.y, node.z))) {
                 node.costMalus += penalty;
             }
+        }
+
+        /** 本次搜索是否允许把可拆方块改判为可走（搭建预算的会话不允许）。 */
+        public boolean canBreak() {
+            return this.capability.canBreak();
         }
 
         /** 这个位置对应的节点是否已经出队（closed）。 */
@@ -152,6 +162,9 @@ public final class BreakPathfinding {
      * （{@code FIRE_IN_NEIGHBOR} 等），而不是被当成普通可走格。</p>
      */
     public static @Nullable PathType breakPathType(Mob mob, PathfindingContext context, int x, int y, int z) {
+        if (!BreakerZombies.capabilityOf(mob).canBreak()) {
+            return null;
+        }
         BlockPos pos = new BlockPos(x, y, z);
         PathType vanilla = WalkNodeEvaluator.getPathTypeStatic(context, pos.mutable());
         if (vanilla != PathType.BLOCKED && vanilla != PathType.FENCE && vanilla != PathType.LEAVES) {
@@ -177,6 +190,9 @@ public final class BreakPathfinding {
      * {@link #nodePenalty} 记在节点上）。</p>
      */
     public static boolean boxContainsConvertedBlock(Mob mob, PathfindingContext context, int x, int y, int z) {
+        if (!BreakerZombies.capabilityOf(mob).canBreak()) {
+            return false;
+        }
         int width = Mth.floor(mob.getBbWidth() + 1.0F);
         int height = Mth.floor(mob.getBbHeight() + 1.0F);
         int depth = Mth.floor(mob.getBbWidth() + 1.0F);

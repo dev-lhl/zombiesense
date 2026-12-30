@@ -3,10 +3,12 @@
   "minVersion": "0.8",
   "package": "com.zombiesense.mixin",
   "mixins": [
+    "MeleeAttackGoalMixin",
     "MobArmorMixin",
     "MobMixin",
     "NearestAttackableTargetGoalMixin",
     "NodeEvaluatorAccessor",
+    "PathNavigationMixin",
     "PathFinderMixin",
     "TargetGoalMixin",
     "TargetGoalAccessor",

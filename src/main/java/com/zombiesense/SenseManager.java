@@ -23,11 +23,14 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.ai.goal.WrappedGoal;
+import net.minecraft.world.entity.ai.goal.target.TargetGoal;
 import net.minecraft.world.entity.ai.goal.target.HurtByTargetGoal;
 import net.minecraft.world.entity.monster.zombie.Zombie;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.phys.Vec3;
+
+import com.zombiesense.mixin.TargetGoalAccessor;
 
 /**
  * 每个服务端维度一份：维护“强加载区块连成的群”和群内共享的路径点。
@@ -40,6 +43,9 @@ import net.minecraft.world.phys.Vec3;
  * <p>本 mod 的群只用<b>强加载区块</b>：玩家模拟距离内的区块 + {@code /forceload} 区块，
  * 逐块用 {@link ServerLevel#areEntitiesActuallyLoadedAndTicking(ChunkPos)} 校验；相邻只认共边
  * （上下左右），<b>斜角不算相邻</b>——区块是正方形，只碰到一个角不能叫连成一片。</p>
+ *
+ * <p>v5 起所有行为以 {@link WorldConfig#active()}（全局开关 + 本存档启用）为前提；普通目标的视线保留时长
+ * 来自存档级配置，并在每次刷新时刷到成员已有的 {@code TargetGoal} 上（局内改值立即生效）。</p>
  *
  * <p>v0.4.9 起每个群、每个目标最多保留一枚静态路径点：只有群内所有僵尸都不再以该目标为目标时创建，
  * 从创建起保留 {@code pathpointLifetimeTicks}；该群任意成员重新索敌到同一目标时立刻删除。
@@ -119,7 +125,7 @@ public final class SenseManager {
     // ------------------------------------------------------------------
 
     public void tick() {
-        if (!SenseConfig.ENABLED.get()) {
+        if (!WorldConfig.active()) {
             return;
         }
         long now = this.level.getGameTime();
@@ -140,9 +146,27 @@ public final class SenseManager {
     private void refresh(long now) {
         this.rebuildGroups();
         this.rebuildMembers();
+        this.applyTargetMemory();
         this.updateTargetMemory(now);
         for (int i = 0; i < this.groups.size(); i++) {
             this.shareObservedTargets(this.groups.get(i));
+        }
+    }
+
+    /** 把配置的“看不见仍索敌时长”刷到成员已有的 TargetGoal 上（原版 HurtByTargetGoal 在 start 时仍会改成 300）。 */
+    private void applyTargetMemory() {
+        int ticks = WorldConfig.effectiveUnseenMemoryTicks();
+        for (int i = 0; i < this.groups.size(); i++) {
+            List<Zombie> members = this.groups.get(i).members;
+            for (int j = 0; j < members.size(); j++) {
+                for (WrappedGoal wrapped : members.get(j).targetSelector.getAvailableGoals()) {
+                    // 受击反击的 300 tick 保留由原版 HurtByTargetGoal 自己管，不动。
+                    if (wrapped.getGoal() instanceof TargetGoalAccessor accessor
+                            && !(wrapped.getGoal() instanceof HurtByTargetGoal)) {
+                        accessor.zombiesense$setUnseenMemoryTicks(ticks);
+                    }
+                }
+            }
         }
     }
 
@@ -210,8 +234,8 @@ public final class SenseManager {
 
     /**
      * mod 直接共享目标时，接收者的 TargetGoal 可能从未运行，原版 unseenTicks 不会倒计时。
-     * 这里每刷新周期看一次视线，连续 200 tick 看不见就清空目标；受击反击的 300 tick 交给原版 Goal 自己管。
-     * 玩家目标另受 70 格上限约束。
+     * 这里每刷新周期看一次视线，连续“看不见仍索敌时长”（存档级配置，默认 200 tick）看不见就清空目标；
+     * 受击反击的 300 tick 交给原版 Goal 自己管。玩家目标另受 70 格上限约束。
      */
     private void updateTargetMemory(long now) {
         Set<UUID> currentMembers = new HashSet<>(this.memberGroups.keySet());
@@ -243,12 +267,12 @@ public final class SenseManager {
                 TargetUnseenState unseen = this.unseenTargets.get(zombieId);
                 if (unseen == null || !unseen.targetId.equals(target.getUUID())) {
                     this.unseenTargets.put(zombieId, new TargetUnseenState(target.getUUID(), now));
-                } else if (now - unseen.sinceTick >= TargetPolicyRules.ORDINARY_UNSEEN_MEMORY_TICKS) {
+                } else if (now - unseen.sinceTick >= WorldConfig.effectiveUnseenMemoryTicks()) {
                     this.unseenTargets.remove(zombieId);
                     zombie.setTarget(null);
                     if (SenseConfig.LOG_VERBOSE.get()) {
-                        ZombieSenseMod.LOGGER.info("[僵尸感知] 僵尸连续看不见目标约 10 秒，清空目标：{}",
-                                zombie.getUUID());
+                        ZombieSenseMod.LOGGER.info("[僵尸感知] 僵尸连续看不见目标 {} tick，清空目标：{}",
+                                WorldConfig.effectiveUnseenMemoryTicks(), zombie.getUUID());
                     }
                 }
             }

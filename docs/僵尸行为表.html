@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>僵尸行为表 — Zombie Sense v5（Minecraft 26.3）</title>
+<style>
+  :root { --mod: #ffb347; --mod-bg: #3a2a10; --mod-border: #ff9f1c; --van-bg: #1d2430; --txt: #e6edf3; --muted: #9aa7b4; }
+  body { margin: 0; padding: 24px; background: #0f141a; color: var(--txt); font: 15px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 17px; margin: 28px 0 8px; padding-left: 8px; border-left: 4px solid var(--mod-border); }
+  .sub { color: var(--muted); margin-bottom: 16px; }
+  table { border-collapse: collapse; width: 100%; max-width: 1100px; }
+  th, td { border: 1px solid #2b3542; padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background: #161c24; color: #c9d4df; font-weight: 600; }
+  td.num { text-align: center; font-variant-numeric: tabular-nums; width: 64px; }
+  tr.van td { background: var(--van-bg); }
+  tr.mod td { background: var(--mod-bg); border-left: 4px solid var(--mod-border); color: #ffe4b5; }
+  tr.mod td:first-child { color: var(--mod); font-weight: 700; }
+  .tag { display: inline-block; font-size: 12px; padding: 0 6px; border-radius: 3px; margin-right: 6px; vertical-align: middle; }
+  .tag.van { background: #2f3b48; color: #b7c3cf; }
+  .tag.mod { background: var(--mod-border); color: #1a1206; font-weight: 700; }
+  code { background: #1b222b; padding: 1px 5px; border-radius: 3px; font-size: 13px; }
+  .legend span { margin-right: 18px; }
+  .note { color: var(--muted); font-size: 13px; margin-top: 6px; max-width: 1100px; }
+  .legend-box { display: inline-block; width: 12px; height: 12px; border-radius: 2px; vertical-align: -2px; margin-right: 6px; }
+</style>
+</head>
+<body>
+
+<h1>僵尸行为表 — Zombie Sense v5</h1>
+<div class="sub">目标环境：Minecraft 26.3 / NeoForge 26.3.0.119。原版数据来自 <code>Zombie.registerGoals()</code> / <code>addBehaviourGoals()</code>（26.3 源码）。<b>数字越小优先级越高</b>；同优先级按注册顺序依次询问。</div>
+
+<div class="legend">
+  <span><i class="legend-box" style="background:var(--van-bg)"></i>原版行为</span>
+  <span><i class="legend-box" style="background:var(--mod-bg);border:1px solid var(--mod-border)"></i>本 mod 插入的行为（高亮）</span>
+</div>
+
+<h2>一、行为 Goal（goalSelector）—— 决定“做什么”</h2>
+<table>
+  <tr><th>优先级</th><th>Goal</th><th>来源</th><th>触发条件与作用</th></tr>
+
+  <tr class="mod"><td class="num">1</td><td><code>BuildPathGoal</code></td><td><span class="tag mod">MOD</span></td>
+      <td>寻路含搭建 + 手里有正常方块 + 在追 / 找 + 玩家 ≤ 35 格 + 原版寻路给出的下一节点脚下没有支撑 → 放一块方块（横向搭桥 / 45° 斜坡 / 垂直搭柱）。<b>v5：优先消耗副手，其次主手</b>。每次只放一块，放完让位重新寻路。</td></tr>
+  <tr class="van"><td class="num">1</td><td><code>BreakDoorGoal</code></td><td><span class="tag van">原版</span></td>
+      <td>仅当僵尸带 <code>canBreakDoors</code>（困难难度 10% × 难度系数；“彻底疯狂”下新刷新的全部带）时动态加入。拆木门。本 mod 不改它，木门仍由原版先拆。</td></tr>
+  <tr class="mod"><td class="num">1</td><td><code>BreakBlocksGoal</code></td><td><span class="tag mod">MOD</span></td>
+      <td>寻路含破坏 + 会拆 + 在追 / 找 + ≤ 35 格 + 路径下一 / 二节点上有可拆方块（硬度 ≤ breakableMaxHardness）且够得着 → 认定并拆，耗时 = 硬度 × 80 tick，认定后坚持拆完（5 秒够不着才放弃）。<b>v5 团队化：同区块够得着的其他会拆僵尸一起加进度</b>。排在 BuildPath 之后，两者条件互斥。</td></tr>
+  <tr class="van"><td class="num">2</td><td><code>SpearUseGoal</code></td><td><span class="tag van">原版</span></td><td>手持矛时的投掷攻击。</td></tr>
+  <tr class="van"><td class="num">3</td><td><code>ZombieAttackGoal</code></td><td><span class="tag van">原版</span></td><td>近战：追向当前目标并在够得着时挥击。有目标时它接管，<code>SeekImpressionGoal</code> 自动让位。</td></tr>
+  <tr class="van"><td class="num">4</td><td><code>ZombieAttackTurtleEggGoal</code></td><td><span class="tag van">原版</span></td><td>附近有海龟蛋时走过去踩碎。</td></tr>
+  <tr class="mod"><td class="num">5</td><td><code>SeekImpressionGoal</code></td><td><span class="tag mod">MOD</span></td>
+      <td>本存档启用 + <b>没有自身目标</b> + 群里有可前往的静态路径点 → 朝最近的路径点走（原版导航分段接近，连续无进展指数退避）。运行期间登记“正在走向路径点”，这是无目标的僵尸也能申请重型寻路的前提。</td></tr>
+  <tr class="van"><td class="num">6</td><td><code>MoveThroughVillageGoal</code></td><td><span class="tag van">原版</span></td><td>随机在村子内部穿行（会拆的僵尸能开门穿过）。</td></tr>
+  <tr class="mod"><td class="num">6</td><td><code>BreakLightSourceGoal</code></td><td><span class="tag mod">MOD</span></td>
+      <td>寻路含破坏 + 会拆 + <b>没目标也没路径点可去</b> + 光源开关开 → 每 20 tick 扫描 6 格内标签 <code>zombiesense:light_sources</code>（默认火把）的方块，走过去拆掉让刷怪更多。低于追击（3）和路径点（5），所以有更重要的事就放下火把。</td></tr>
+  <tr class="van"><td class="num">7</td><td><code>WaterAvoidingRandomStrollGoal</code></td><td><span class="tag van">原版</span></td><td>随机游荡（避水）。</td></tr>
+  <tr class="van"><td class="num">8</td><td><code>LookAtPlayerGoal</code></td><td><span class="tag van">原版</span></td><td>8 格内看向玩家。</td></tr>
+  <tr class="van"><td class="num">8</td><td><code>RandomLookAroundGoal</code></td><td><span class="tag van">原版</span></td><td>随机看向四周。</td></tr>
+</table>
+<div class="note">26.3 的 <code>Zombie</code> <b>没有</b> <code>FloatGoal</code>（不会主动浮水），<code>Drowned</code> 的差异见第三节。本 mod 的四个 Goal 在 <code>EntityJoinLevelEvent</code> 时按类型幂等补入（26.x 没有 RegisterGoalsEvent）。</div>
+
+<h2>二、索敌 Goal（targetSelector）—— 决定“打谁”</h2>
+<table>
+  <tr><th>优先级</th><th>Goal</th><th>来源</th><th>触发条件与作用</th></tr>
+  <tr class="van"><td class="num">1</td><td><code>HurtByTargetGoal</code></td><td><span class="tag van">原版</span></td>
+      <td>被打后反击攻击者，并惊动附近的僵尸猪灵。目标记忆 300 tick 由原版在 start 时设定，<b>本 mod 不改这一项</b>。</td></tr>
+  <tr class="van"><td class="num">2</td><td><code>NearestAttackableTargetGoal&lt;Player&gt;</code></td><td><span class="tag van">原版</span> <span class="tag mod">MOD 增强</span></td>
+      <td>follow_range（35 格）内最近的玩家。原版要求视线；<b>会拆僵尸</b>在“隔可拆方块索敌”开着时不要求裸视线，但视线上的碰撞方块必须全部可拆。<b>v5：看不见仍索敌时长可调</b>（默认 200 tick，原版 60）。</td></tr>
+  <tr class="van"><td class="num">3</td><td><code>NearestAttackableTargetGoal&lt;AbstractVillager&gt;</code></td><td><span class="tag van">原版</span></td><td>最近的村民（含各职业）。同样受益于会拆僵尸的隔墙索敌与记忆时长。</td></tr>
+  <tr class="van"><td class="num">3</td><td><code>NearestAttackableTargetGoal&lt;IronGolem&gt;</code></td><td><span class="tag van">原版</span></td><td>最近的铁傀儡。</td></tr>
+  <tr class="van"><td class="num">5</td><td><code>NearestAttackableTargetGoal&lt;Turtle&gt;</code></td><td><span class="tag van">原版</span></td><td>随机间隔 10 tick 扫一次，只在陆地上的小海龟。</td></tr>
+</table>
+<div class="note">本 mod <b>不新增索敌 Goal</b>，而是在 <code>LivingChangeTargetEvent</code> 上做“群内共享目标 / 整群丢失后建路径点”（<code>SenseManager</code>），以及玩家距离分档：≤ 35 格允许重型拆 / 搭寻路，&gt; 35 格仅原版寻路，&gt; 70 格忽略玩家。</div>
+
+<h2>三、变种差异</h2>
+<table>
+  <tr><th>变种</th><th>与基础僵尸的差异（原版）</th><th>v5 默认是否受管</th></tr>
+  <tr><td><code>Zombie</code> 僵尸</td><td>—（上表即基础僵尸）</td><td>是</td></tr>
+  <tr><td><code>Husk</code> 尸壳</td><td>只在 Goal 之外有差异（日晒不死、饥饿效果、在沙漠生成），Goal 表与基础僵尸相同。</td><td>是</td></tr>
+  <tr><td><code>Drowned</code> 溺尸</td><td>重写 <code>addBehaviourGoals</code>：1 <code>DrownedGoToWaterGoal</code>，2 <code>DrownedTridentAttackGoal</code> / <code>DrownedAttackGoal</code>，5 <code>DrownedGoToBeachGoal</code>，6 <code>DrownedSwimUpGoal</code>，7 <code>RandomStrollGoal</code>；索敌多一个 3 优先级的美西螈。另外它重写了 <code>populateDefaultEquipmentSlots</code> 且不调 super，所以“僵尸必然披甲”对它无效（原版给溺尸的装备流程照旧）。</td><td>是</td></tr>
+  <tr><td><code>ZombieVillager</code> 僵尸村民</td><td>Goal 表与基础僵尸相同；有 cured（治疗）流程，本 mod 的拾取限制只影响“捡地上的东西”，不影响治疗。</td><td>是</td></tr>
+  <tr><td><code>ZombifiedPiglin</code> 僵尸猪灵</td><td>中立生物（只在被激怒时攻击），<b>默认不在“对哪些僵尸生效”列表里</b>；需要时可把 <code>minecraft:zombified_piglin</code> 加进列表。</td><td>否（可手动加入）</td></tr>
+</table>
+
+<h2>四、Goal 之外的 Mixin 行为</h2>
+<table>
+  <tr><th>Mixin</th><th>作用</th><th>受哪些门控</th></tr>
+  <tr class="mod"><td><code>MobMixin</code>（<code>canHoldItem</code>）</td><td>受管僵尸的<b>手部</b>只捡正常方块（完整一格、非重力、非方块实体，<code>isCollisionShapeFullBlock</code>）与工具（带 <code>tool</code> / <code>weapon</code> 组件），杂物一律不捡；能装进护甲槽且该生物装得上的装备（<code>isArmorForSlot</code>）放行给原版，在护甲槽按护甲值 / 韧性 / 附魔 / 耐久比较换装（beta.5）。</td><td>全局开关 + 本存档启用 + 生效列表</td></tr>
+  <tr class="mod"><td><code>MobMixin</code>（<code>equipItemIfPossible</code>）</td><td>护甲槽装不下（当前护甲更好、绑定诅咒等）时，原版会退而把护甲塞进空主手；受管僵尸直接返回空（不捡），手部仍只收正常方块 / 工具。本身属于手部白名单的混合装备不拦（beta.5）。</td><td>全局开关 + 本存档启用 + 生效列表</td></tr>
+  <tr class="mod"><td><code>MobMixin</code>（<code>pickUpItem</code> 前 / 后）</td><td>同类方块并进手里那一组（双手）；主手方块 + 地上工具时先把方块挪到副手；原版捡完后剩下的正常方块并进副手。</td><td>同上 + <code>stackPickup</code></td></tr>
+  <tr class="mod"><td><code>MobMixin</code>（<code>aiStep</code>）</td><td>会拆僵尸拾取范围与玩家一样大（1.0 / 0.5 / 1.0）。</td><td>会拆</td></tr>
+  <tr class="mod"><td><code>MobArmorMixin</code></td><td>“僵尸必然披甲”开着时，让原版“是否披甲”的 0.15 × 难度系数判定默认通过；材质 / 件数 / 附魔仍随机。</td><td>全局 + 本存档 + 列表 + 僵尸必然披甲</td></tr>
+  <tr class="mod"><td><code>TargetGoalMixin</code></td><td>把受管僵尸 TargetGoal 的 <code>unseenMemoryTicks</code> 从 60 改为存档级配置值（默认 200）；局内改值后由 <code>SenseManager</code> 刷到已有 Goal 上。HurtByTargetGoal 的 300 不动。</td><td>全局 + 本存档 + 列表</td></tr>
+  <tr class="mod"><td><code>NearestAttackableTargetGoalMixin</code></td><td>会拆僵尸隔“它能拆的方块”索敌（不是无条件透视）。</td><td>会拆 + <code>breakerSenseThroughWalls</code></td></tr>
+  <tr class="mod"><td><code>PathFinderMixin</code> + <code>WalkNodeEvaluatorMixin</code></td><td>原版寻路失败 / 不完整且确认卡住时，由 <code>PathFallback</code> 按 <code>HeavyPathScheduler</code> 的区块额度启动一次带拆 / 搭规则的搜索；可拆方块改判为可走并按硬度加代价、追加 45° 上 / 下与垂直下挖、追加横桥 / 斜坡 / 搭柱。</td><td>全局 + 本存档 + 列表 + 在追 / 找 + ≤ 35 格 + 寻路含破坏 / 搭建 + 每区块冷却与顺位</td></tr>
+</table>
+
+<div class="note">生成依据：26.3 NeoForge 补丁后源码（<code>minecraft-patched-26.3.0.119-sources.jar</code>）中的 <code>Zombie</code> / <code>Drowned</code>；本 mod 行为见 <code>com.zombiesense.*Goal</code> 与 <code>mixin/*</code>。手写维护，改代码时同步更新此页。</div>
+
+</body>
+</html>

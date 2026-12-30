@@ -1,11 +1,16 @@
 package com.zombiesense;
 
+import java.util.Collections;
 import java.util.EnumSet;
+import java.util.List;
+import java.util.Set;
+import java.util.WeakHashMap;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.item.component.SwingAnimation;
 import net.minecraft.world.entity.ai.goal.Goal;
 import net.minecraft.world.entity.monster.zombie.Zombie;
@@ -28,6 +33,9 @@ import net.neoforged.neoforge.common.CommonHooks;
  * <p><b>坚持拆完</b>：一旦认定了某个方块，只要它还是可拆方块就不再换目标（哪怕路径重算、索敌对象变化），
  * 只有连续 {@link #GIVE_UP_TICKS} 够不着它（被击退、卡住）才放弃。</p>
  *
+ * <p><b>v5 团队化</b>：认定方块后登记到 {@link TeamBreaking}；同一区块内够得着的其他会拆僵尸会顺手帮忙，
+ * 每多一个帮手进度每 tick 多走一格（帮手挥臂、出敲击声，但不负责最终拆除）。</p>
+ *
  * <p>优先级 1：与原版 {@code BreakDoorGoal} 同级但排在它之后（困难难度下木门仍由原版先拆），高于投矛（2）/ 近战（3）。</p>
  */
 public final class BreakBlocksGoal extends Goal {
@@ -42,6 +50,16 @@ public final class BreakBlocksGoal extends Goal {
 
     /** 认定的方块连续这么久够不着才放弃（100 tick = 5 秒）。 */
     private static final int GIVE_UP_TICKS = 100;
+
+    /**
+     * 正在拆方块的僵尸：拆的时候要保住刚拿到的含拆路径。
+     *
+     * <p>原版 {@code MeleeAttackGoal.stop()} 会调用 {@code navigation.stop()}；{@code PathNavigation} 也会在
+     * 约 100 tick 没有位移时判定卡住并清掉路径。拆木头默认要 160 tick，所以不保护的话，拆一块的工夫路径就没了：
+     * 拆完只能从当前位置重新做普通寻路，往往得到一条通往“离目标最近的可达点”的部分路径，看起来就是挖一块就走掉。
+     * 这里只记录“当前正在拆”的弱引用，供 {@code MeleeAttackGoalMixin} / {@code PathNavigationMixin} 放行。</p>
+     */
+    private static final Set<Zombie> NAVIGATION_HOLDERS = Collections.newSetFromMap(new WeakHashMap<>());
 
     private final Zombie zombie;
 
@@ -63,6 +81,11 @@ public final class BreakBlocksGoal extends Goal {
     public BreakBlocksGoal(Zombie zombie) {
         this.zombie = zombie;
         this.setFlags(EnumSet.of(Flag.MOVE, Flag.LOOK));
+    }
+
+    /** 这只生物是否正在拆方块、需要保住手上的导航路径。 */
+    public static boolean keepsNavigation(Mob mob) {
+        return mob instanceof Zombie zombie && NAVIGATION_HOLDERS.contains(zombie);
     }
 
     @Override
@@ -113,6 +136,9 @@ public final class BreakBlocksGoal extends Goal {
             return false;
         }
         this.breakPos = pos;
+        // 在 canUse 返回 true 之前登记：GoalSelector 先停掉抢走 MOVE/LOOK 的旧 Goal，再启动本 Goal，
+        // 旧 Goal 的 stop() 必须已经能看到这个标记，才能不把刚拿到的路径清掉。
+        NAVIGATION_HOLDERS.add(this.zombie);
         return true;
     }
 
@@ -128,7 +154,7 @@ public final class BreakBlocksGoal extends Goal {
         if (this.finished || this.breakPos == null) {
             return false;
         }
-        if (!SenseConfig.ENABLED.get() || !BreakerZombies.isBreaker(this.zombie)) {
+        if (!BreakerZombies.canBreakNow(this.zombie)) {
             return false;
         }
         if (!(this.zombie.level() instanceof ServerLevel level) || !BreakerZombies.isBreakable(level, this.breakPos)) {
@@ -151,6 +177,7 @@ public final class BreakBlocksGoal extends Goal {
         this.finished = false;
         if (this.breakPos != null && this.zombie.level() instanceof ServerLevel level) {
             this.totalBreakTime = BreakerZombies.breakTicks(level, this.breakPos);
+            TeamBreaking.register(this.zombie, this.breakPos);
         }
     }
 
@@ -158,9 +185,11 @@ public final class BreakBlocksGoal extends Goal {
     public void stop() {
         if (this.breakPos != null && this.zombie.level() instanceof ServerLevel level) {
             level.destroyBlockProgress(this.zombie.getId(), this.breakPos, -1);
+            TeamBreaking.unregister(this.zombie, this.breakPos);
         }
         this.breakPos = null;
         this.finished = false;
+        NAVIGATION_HOLDERS.remove(this.zombie);
     }
 
     @Override
@@ -179,15 +208,18 @@ public final class BreakBlocksGoal extends Goal {
             return;
         }
         this.zombie.getLookControl().setLookAt(Vec3.atCenterOf(pos));
-        if (this.zombie.getRandom().nextInt(20) == 0) {
-            level.playSound(null, pos, level.getBlockState(pos).getSoundType(level, pos, this.zombie).getHitSound(),
-                    SoundSource.HOSTILE, 0.6F, 1.0F);
-            if (!this.zombie.isSwinging()) {
-                this.zombie.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT);
-            }
+        boolean sound = this.zombie.getRandom().nextInt(20) == 0;
+        this.swingAt(level, pos, this.zombie, sound);
+
+        // v5 团队化：同区块够得着的其他会拆僵尸顺手施加裂痕，每个帮手让进度每 tick 多走一格。
+        List<Zombie> helpers = TeamBreaking.helpers(level, this.zombie, pos);
+        for (int i = 0; i < helpers.size(); i++) {
+            Zombie helper = helpers.get(i);
+            helper.getLookControl().setLookAt(Vec3.atCenterOf(pos));
+            this.swingAt(level, pos, helper, sound && i == 0);
         }
 
-        this.breakTime++;
+        this.breakTime += 1 + helpers.size();
         int progress = (int) ((float) this.breakTime / this.totalBreakTime * 10.0F);
         if (progress != this.lastProgress) {
             level.destroyBlockProgress(this.zombie.getId(), pos, progress);
@@ -200,6 +232,17 @@ public final class BreakBlocksGoal extends Goal {
             if (CommonHooks.canEntityDestroy(level, pos, this.zombie)) {
                 level.destroyBlock(pos, BreakerZombies.dropsEnabled(), this.zombie, 0);
             }
+        }
+    }
+
+    /** 挥臂与敲击声：认定者每 tick 都看，帮手也照同样概率挥；声音每 tick 最多出一次。 */
+    private void swingAt(ServerLevel level, BlockPos pos, Zombie zombie, boolean sound) {
+        if (sound) {
+            level.playSound(null, pos, level.getBlockState(pos).getSoundType(level, pos, zombie).getHitSound(),
+                    SoundSource.HOSTILE, 0.6F, 1.0F);
+        }
+        if (zombie.getRandom().nextInt(20) == 0 && !zombie.isSwinging()) {
+            zombie.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT);
         }
     }
 }

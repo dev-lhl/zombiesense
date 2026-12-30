@@ -85,7 +85,7 @@ public final class BreakLightSourceGoal extends Goal {
 
     @Override
     public boolean canUse() {
-        if (this.lightPos != null || !BreakerZombies.lightBreakingEnabled() || !SenseConfig.ENABLED.get()
+        if (this.lightPos != null || !BreakerZombies.lightBreakingEnabled() || !WorldConfig.active()
                 || !BreakerZombies.isBreaker(this.zombie)) {
             return false;
         }
@@ -110,7 +110,7 @@ public final class BreakLightSourceGoal extends Goal {
 
     @Override
     public boolean canContinueToUse() {
-        if (this.finished || this.lightPos == null || !SenseConfig.ENABLED.get()
+        if (this.finished || this.lightPos == null || !WorldConfig.active()
                 || !BreakerZombies.lightBreakingEnabled()
                 || !BreakerZombies.isBreaker(this.zombie)) {
             return false;

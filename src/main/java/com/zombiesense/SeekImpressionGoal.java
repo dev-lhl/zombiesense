@@ -76,7 +76,7 @@ public final class SeekImpressionGoal extends Goal {
 
     @Override
     public boolean canUse() {
-        if (!SenseConfig.ENABLED.get() || !SenseConfig.SEEK_IMPRESSIONS.get()) {
+        if (!WorldConfig.active() || !SenseConfig.SEEK_IMPRESSIONS.get()) {
             return false;
         }
         if (this.zombie.isRemoved() || this.zombie.isNoAi() || this.zombie.isPassenger()) {
@@ -120,7 +120,7 @@ public final class SeekImpressionGoal extends Goal {
         if (this.arrived || this.impression == null) {
             return false;
         }
-        if (!SenseConfig.ENABLED.get() || !SenseConfig.SEEK_IMPRESSIONS.get()) {
+        if (!WorldConfig.active() || !SenseConfig.SEEK_IMPRESSIONS.get()) {
             return false;
         }
         if (this.zombie.getTarget() != null) {

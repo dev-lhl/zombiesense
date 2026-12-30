@@ -5,6 +5,7 @@ import java.util.EnumSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.ai.goal.Goal;
 import net.minecraft.world.entity.monster.zombie.Zombie;
@@ -17,7 +18,7 @@ import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.Nullable;
 
 /**
- * 用主手里的方块搭路：含搭建的寻路（{@link BuildPathfinding}）在缺口上给出了节点，僵尸走到跟前会被本 Goal 接住，
+ * 用手里的方块搭路（v5 起副手优先，见 {@link BuildPathfinding#heldBuildBlock}）：含搭建的寻路（{@link BuildPathfinding}）在缺口上给出了节点，僵尸走到跟前会被本 Goal 接住，
  * 先放下方块再让它继续走。做法与 {@link BreakBlocksGoal} 一致：看路径的下一个节点，占用 MOVE + LOOK 让原版追击 /
  * 路径点 Goal 让位，放完就停，由它们重新寻路继续走。
  *
@@ -56,8 +57,11 @@ public final class BuildPathGoal extends Goal {
     /** 本次要放方块的位置；null = 当前没有在搭。 */
     private @Nullable BlockPos placePos;
 
-    /** 要放的方块，start 时记下；主手换了东西就放弃。 */
+    /** 要放的方块，start 时记下；对应槽位换了东西就放弃。 */
     private @Nullable Block block;
+
+    /** 方块所在槽位（v5：副手优先，其次主手）。 */
+    private EquipmentSlot slot = EquipmentSlot.MAINHAND;
 
     /** 垂直搭柱：方块放在自己脚下，需要先跳起来。 */
     private boolean pillar;
@@ -77,17 +81,18 @@ public final class BuildPathGoal extends Goal {
 
     @Override
     public boolean canUse() {
-        if (this.placePos != null || !BreakerZombies.isBreakPathfinding(this.zombie) || !BreakerZombies.buildPathEnabled()) {
+        if (this.placePos != null || !BreakerZombies.canBuildNow(this.zombie)) {
             return false;
         }
         if (this.zombie.isNoAi() || this.zombie.isPassenger() || this.zombie.isInWater() || this.zombie.isInLava()
                 || !this.zombie.onGround()) {
             return false;
         }
-        Block held = BuildPathfinding.heldBuildBlock(this.zombie);
+        BuildPathfinding.HeldBlock held = BuildPathfinding.heldBuildBlock(this.zombie);
         if (held == null || !(this.zombie.level() instanceof ServerLevel level)) {
             return false;
         }
+        Block heldBlock = held.block();
         Path path = this.zombie.getNavigation().getPath();
         if (path == null || path.isDone()) {
             return false;
@@ -114,7 +119,7 @@ public final class BuildPathGoal extends Goal {
         if (BuildPathfinding.hasSupport(level, node)) {
             return false;
         }
-        if (!BuildPathfinding.canPlaceSupport(level, this.zombie, held, place)) {
+        if (!BuildPathfinding.canPlaceSupport(level, this.zombie, heldBlock, place)) {
             return false;
         }
         if (place.equals(this.failedPos) && level.getGameTime() < this.failedUntilTick) {
@@ -128,7 +133,8 @@ public final class BuildPathGoal extends Goal {
             }
         }
         this.placePos = place;
-        this.block = held;
+        this.block = heldBlock;
+        this.slot = held.slot();
         return true;
     }
 
@@ -137,11 +143,10 @@ public final class BuildPathGoal extends Goal {
         if (this.finished || this.placePos == null || this.block == null) {
             return false;
         }
-        if (!SenseConfig.ENABLED.get() || !BreakerZombies.buildPathEnabled()
-                || !BreakerZombies.isBreakPathfinding(this.zombie)) {
+        if (!BreakerZombies.canBuildNow(this.zombie)) {
             return false;
         }
-        ItemStack held = this.zombie.getMainHandItem();
+        ItemStack held = this.zombie.getItemBySlot(this.slot);
         if (held.isEmpty() || held.getItem() != this.block.asItem()) {
             return false;
         }
@@ -164,6 +169,7 @@ public final class BuildPathGoal extends Goal {
     public void stop() {
         this.placePos = null;
         this.block = null;
+        this.slot = EquipmentSlot.MAINHAND;
         this.finished = false;
     }
 
@@ -230,13 +236,14 @@ public final class BuildPathGoal extends Goal {
     }
 
     private void consume(ServerLevel level, BlockPos pos, Block block) {
-        this.zombie.getMainHandItem().shrink(1);
+        this.zombie.getItemBySlot(this.slot).shrink(1);
         BlockState state = level.getBlockState(pos);
         // 26.3 起无参 getSoundType() 已过时，用带世界 / 位置的重载。
         level.playSound(null, pos, state.getSoundType(level, pos, null).getPlaceSound(), SoundSource.HOSTILE, 1.0F, 0.8F);
     }
 
     private void swing() {
-        this.zombie.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT);
+        this.zombie.swing(this.slot == EquipmentSlot.OFFHAND ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND,
+                SwingAnimation.DEFAULT);
     }
 }

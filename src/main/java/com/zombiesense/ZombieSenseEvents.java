@@ -29,7 +29,8 @@ public final class ZombieSenseEvents {
      * 僵尸出现（刷出 / 区块加载 / 跨维度 / 转化）→ 补 {@link SeekImpressionGoal}、{@link BuildPathGoal}、{@link BreakBlocksGoal}
      * 与 {@link BreakLightSourceGoal}，
      * 旧策略下按 {@code sharedPathLength} 调大原版寻路长度；v0.4.5 默认的原版优先策略不再覆盖它。
-     * 若 insane 开关开着，新刷新（非区块加载）的僵尸一律带上拆门属性。
+     * v5：若存档级“彻底疯狂”开着，新刷新（非区块加载）的僵尸一律带上拆门属性；
+     * “不生成小僵尸”开着时新刷新的小僵尸一律成年（小僵尸骑士也会从鸡上下来）。
      * v0.4.3 的“必定披甲”不在这里补：它在原版披甲判定处直接把门槛设为通过（见 {@code MobArmorMixin}），
      * 只有原本就会走到那一步骰甲的生成流程才会生效。
      */
@@ -43,12 +44,18 @@ public final class ZombieSenseEvents {
         if (level.isClientSide() || !HordeZombies.isHordeZombie(zombie)) {
             return;
         }
-        // 总开关关闭时本 mod 完全不接管：不改新僵尸的难度／拾取属性，也不补自定义 Goal。
-        if (!SenseConfig.ENABLED.get()) {
+        // 全局开关或本存档关闭时本 mod 完全不接管：不改新僵尸的难度／拾取属性，也不补自定义 Goal。
+        if (!WorldConfig.active()) {
             return;
         }
 
         boolean newSpawn = !event.loadedFromDisk();
+        if (newSpawn && WorldConfig.effectiveNoBabies() && zombie.isBaby()) {
+            if (zombie.isPassenger()) {
+                zombie.stopRiding();
+            }
+            zombie.setBaby(false);
+        }
         // finalizeSpawn 在加入世界之前就已跑完（EntityType.create / NaturalSpawner），这里覆盖不会被它冲掉；
         // 区块加载进来的僵尸不算“新刷新”。
         if (BreakerZombies.forceAllSpawns() && newSpawn && !zombie.canBreakDoors()) {
@@ -84,7 +91,7 @@ public final class ZombieSenseEvents {
      */
     @SubscribeEvent
     public void onLivingChangeTarget(LivingChangeTargetEvent event) {
-        if (!SenseConfig.ENABLED.get()) {
+        if (!WorldConfig.active()) {
             return;
         }
         if (!(event.getEntity() instanceof Zombie zombie) || !HordeZombies.isHordeZombie(zombie)) {
@@ -123,11 +130,13 @@ public final class ZombieSenseEvents {
 
     @SubscribeEvent
     public void onLevelTick(LevelTickEvent.Post event) {
-        if (!SenseConfig.ENABLED.get()) {
+        if (!WorldConfig.active()) {
             return;
         }
         if (event.getLevel() instanceof ServerLevel level) {
             SenseManager.get(level).tick();
+            // v5：重型寻路的按区块分配在所有实体 tick 完之后统一发票据。
+            HeavyPathScheduler.tick(level, level.getGameTime());
         }
     }
 
@@ -135,6 +144,7 @@ public final class ZombieSenseEvents {
     public void onLevelUnload(LevelEvent.Unload event) {
         if (event.getLevel() instanceof ServerLevel level) {
             PathFallback.onLevelUnload(level);
+            TeamBreaking.clearLevel(level);
             SenseManager.unload(level);
         }
     }
@@ -142,6 +152,7 @@ public final class ZombieSenseEvents {
     @SubscribeEvent
     public void onServerStopped(ServerStoppedEvent event) {
         PathFallback.clearRuntime();
+        TeamBreaking.clearAll();
         SenseManager.clearAll();
     }
 
